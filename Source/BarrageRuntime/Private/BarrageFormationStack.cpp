@@ -80,7 +80,7 @@ bool FBarrageFormationStackCompiler::Validate(const FBarragePatternLayer& Layer,
             return Fail(Error,FString::Printf(TEXT("Formation / Block %d: missing or duplicated stable ID."),I+1));
         Ids.Add(B.BlockId);
         if (!B.bEnabled) continue;
-        if (!IsValidGeometry(B.Geometry) || !FMath::IsFinite(B.ModifierAngleDegrees) || !FMath::IsFinite(B.ModifierDistanceCm) ||
+        if (!IsValidGeometry(B.Geometry) || !FMath::IsFinite(B.ModifierAngleDegrees) || B.ModifierRotationDegrees.ContainsNaN() || !FMath::IsFinite(B.ModifierDistanceCm) ||
             B.ModifierJitterCm.ContainsNaN() || B.ModifierJitterCm.X < 0.0 || B.ModifierJitterCm.Y < 0.0 || B.ModifierJitterCm.Z < 0.0 ||
             B.ModifierJitterCm.GetAbsMax() > 100000.0 ||
             B.ModifierOffset.ContainsNaN() || B.ModifierScale.ContainsNaN())
@@ -257,7 +257,10 @@ bool FBarrageFormationStackCompiler::Generate(const FBarragePatternLayer& Layer,
                     break;
                 case EBarrageFormationBlockKind::Rotate:
                 {
-                    const FQuat Rotate(FVector::UpVector,FMath::DegreesToRadians(double(B.ModifierAngleDegrees)));
+                    const FVector Angles = B.ModifierRotationDegrees.IsNearlyZero() &&
+                        !FMath::IsNearlyZero(B.ModifierAngleDegrees)
+                        ? FVector(0,0,B.ModifierAngleDegrees) : B.ModifierRotationDegrees;
+                    const FQuat Rotate = FRotator(Angles.Y,Angles.Z,Angles.X).Quaternion();
                     Shot.LocalPosition=Rotate.RotateVector(Shot.LocalPosition);
                     Shot.LocalDirection=Rotate.RotateVector(Shot.LocalDirection);
                     UpdateDirection(Shot,Settings,bHasTarget,Target);

@@ -29,6 +29,7 @@ struct BARRAGERUNTIME_API FBarrageScheduledShot
     float GroupTurnRateDegrees = 0.0f;
     float GroupReleaseSeconds = 0.0f;
     float GroupClockOffsetSeconds = 0.0f;
+    float GroupReferenceRadiusCm = 0.0f; // Maximum authored formation radius: shared Distance clock.
     int32 GroupIdentity = INDEX_NONE;
     bool bOrbit = false;
     bool bStationary = false;

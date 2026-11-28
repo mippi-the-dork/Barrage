@@ -81,6 +81,7 @@ void FBarragePatternPreviewModel::Reset()
 {
     Points.Reset();
     TrackedGroupPaths.Reset();
+    ReentryGroupPaths.Reset();
     ImpactTimes.Reset();
     Duration = 0.0;
     FlightDuration = 0.0;
@@ -177,6 +178,7 @@ bool FBarragePatternPreviewModel::Rebuild(const UBarragePattern* Pattern, int32 
         P.GroupTurnRateDegrees = Shot.GroupTurnRateDegrees;
         P.GroupReleaseSeconds = Shot.GroupReleaseSeconds;
         P.GroupClockOffsetSeconds = Shot.GroupClockOffsetSeconds;
+        P.GroupReferenceRadiusCm = Shot.GroupReferenceRadiusCm;
         P.OrbitAxis = Shot.OrbitAxis;
         P.OrbitDegreesPerSecond = Shot.OrbitDegreesPerSecond;
         P.OrbitReleaseSeconds = Shot.OrbitReleaseAgeSeconds;
@@ -487,7 +489,75 @@ FVector FBarragePatternPreviewModel::EvaluatePosition(int32 Index, double Global
     return EvaluatePositionInternal(Index, GlobalTime, 0);
 }
 
-FVector FBarragePatternPreviewModel::EvaluatePositionInternal(int32 Index, double GlobalTime, int32 Depth) const
+FVector FBarragePatternPreviewModel::EvaluateFacing(int32 Index, double GlobalTime) const
+{
+    if (!Points.IsValidIndex(Index)) return FVector::ForwardVector;
+    const FBarragePreviewPoint& P = Points[Index];
+    const FVector Initial = P.Direction.GetSafeNormal(UE_SMALL_NUMBER, FVector::ForwardVector);
+    if (GlobalTime <= P.FireTime) return Initial;
+    const double Age = FMath::Max(0.0, GlobalTime - P.FireTime);
+    // A stationary Tracker does not produce a usable positional derivative.
+    // Reconstruct the entrance orientation and integrate the turn-rate limit
+    // using the same 60 Hz steering increment as the runtime.
+    for (int32 PhaseIndex = 0; PhaseIndex < int32(P.MotionProgram.NumPhases); ++PhaseIndex)
+    {
+        const FBarrageMotionPhase& Phase = P.MotionProgram.Phases[PhaseIndex];
+        if (!Phase.bStationary || !Phase.bTracker) continue;
+        const double StartAge = PhaseIndex > 0 &&
+            P.MotionProgram.Phases[PhaseIndex - 1].TransitionCondition == EBarrageMotionTransitionCondition::Age
+                ? double(P.MotionProgram.Phases[PhaseIndex - 1].EndAgeSeconds) : 0.0;
+        const double EndAge = PhaseIndex + 1 < int32(P.MotionProgram.NumPhases) &&
+            Phase.TransitionCondition == EBarrageMotionTransitionCondition::Age
+                ? double(Phase.EndAgeSeconds) : TNumericLimits<double>::Max();
+        if (Age < StartAge || Age >= EndAge) continue;
+        const double StartTime = P.FireTime + StartAge;
+        const FVector StartPosition = EvaluatePosition(Index, StartTime);
+        const FVector Previous = EvaluatePosition(Index, FMath::Max(P.FireTime, StartTime - 0.005));
+        FVector Facing = (StartPosition - Previous).GetSafeNormal(UE_SMALL_NUMBER, Initial);
+        // Stationary aiming with a static target is exactly one bounded turn.
+        // Moving-target samples are capped to avoid frame spikes for thousands
+        // of shots with long authored lifetimes.
+        if (!Target.bEnabled)
+        {
+            if (P.bHasTrackerTarget)
+                Facing = FBarrageSimulation::SteerToward(Facing, StartPosition, P.TrackerTargetPosition,
+                    Phase.TrackerTurnRateDegrees, GlobalTime - StartTime).GetSafeNormal(UE_SMALL_NUMBER, Facing);
+            return Facing;
+        }
+        const double SimEnd = GlobalTime;
+        const double FixedSpan = FMath::Max(1.0 / 60.0, (SimEnd - StartTime) / 240.0);
+        for (double Time = StartTime; Time < SimEnd - 1.e-9; )
+        {
+            const double Span = FMath::Min(FixedSpan, SimEnd - Time);
+            const FVector Aim = Target.bEnabled ? Target.PositionAt(Time + Span) : P.TrackerTargetPosition;
+            if (Target.bEnabled || P.bHasTrackerTarget)
+                Facing = FBarrageSimulation::SteerToward(Facing, StartPosition, Aim,
+                    Phase.TrackerTurnRateDegrees, Span).GetSafeNormal(UE_SMALL_NUMBER, Facing);
+            Time += Span;
+        }
+        return Facing;
+    }
+    // For translating shots, the trajectory tangent conveys authored facing.
+    const double Sample = 0.004;
+    const FVector Current = EvaluatePosition(Index, GlobalTime);
+    const FVector Earlier = EvaluatePosition(Index, FMath::Max(P.FireTime, GlobalTime - Sample));
+    return (Current - Earlier).GetSafeNormal(UE_SMALL_NUMBER, Initial);
+}
+
+TArray<FBarragePreviewMotionEvent> FBarragePatternPreviewModel::EvaluateMotionEvents(int32 Index, double ThroughGlobalTime) const
+{
+    TArray<FBarragePreviewMotionEvent> Events;
+    if (!Points.IsValidIndex(Index) || ThroughGlobalTime <= Points[Index].FireTime) return Events;
+    EvaluatePositionInternal(Index, ThroughGlobalTime, 0, &Events);
+    Events.Sort([](const FBarragePreviewMotionEvent& A, const FBarragePreviewMotionEvent& B)
+    {
+        if (A.Time != B.Time) return A.Time < B.Time;
+        return A.FromPhase < B.FromPhase;
+    });
+    return Events;
+}
+
+FVector FBarragePatternPreviewModel::EvaluatePositionInternal(int32 Index, double GlobalTime, int32 Depth, TArray<FBarragePreviewMotionEvent>* TraceEvents) const
 {
     if (!Points.IsValidIndex(Index)) return FVector::ZeroVector;
     const FBarragePreviewPoint& P = Points[Index];
@@ -496,6 +566,243 @@ FVector FBarragePatternPreviewModel::EvaluatePositionInternal(int32 Index, doubl
     if (P.bAnchored && Depth < 8 && Points.IsValidIndex(P.AnchorIndex) && P.AnchorIndex != Index)
         SpawnPosition = EvaluatePositionInternal(P.AnchorIndex, P.FireTime, Depth + 1) + P.RelativeAnchorOffset;
     const double Age = FMath::Max(0.0, GlobalTime - P.FireTime);
+    // Re-formed groups use the same invocation-scoped center history. All
+    // members evaluate that center by phase/clock, never by projectile order.
+    auto SharedPhaseCenter = [&](const FBarrageMotionPhase& Phase, int32 PhaseIndex,
+        double PhaseStart, double AtClock) -> FTrackedGroupFrame
+    {
+        FTrackedGroupFrame Initial;
+        Initial.Center=P.OrbitCenter;
+        Initial.Velocity=Phase.GroupTravelVelocity*Phase.SpeedMultiplier;
+        const double Elapsed=FMath::Max(0.0,AtClock-PhaseStart);
+        if (!Phase.bTracker || P.GroupIdentity == INDEX_NONE)
+        {
+            Initial.Center+=Initial.Velocity*Elapsed;
+            return Initial;
+        }
+        constexpr double Fixed=1.0/60.0;
+        constexpr int32 MaxFrames=7201;
+        const int32 Key=P.GroupIdentity*32+PhaseIndex;
+        TArray<FTrackedGroupFrame>& Frames=ReentryGroupPaths.FindOrAdd(Key);
+        if (Frames.IsEmpty()) Frames.Add(Initial);
+        const int32 FullSteps=FMath::Min(FMath::Max(0,FMath::FloorToInt(Elapsed/Fixed+1.e-8)),MaxFrames-1);
+        auto Advance=[&](FTrackedGroupFrame From,double Clock,double Span)->FTrackedGroupFrame
+        {
+            if (P.bHasTrackerTarget)
+            {
+                const double WorldTime=P.FireTime-double(P.GroupClockOffsetSeconds)+Clock;
+                FVector Aim=Target.bEnabled?Target.PositionAt(WorldTime):P.TrackerTargetPosition;
+                if (Phase.bTrackerPredictLead && Target.bEnabled)
+                    Aim=FBarrageSimulation::PredictInterceptTarget(From.Center,From.Velocity.Size(),
+                        Aim,Target.VelocityAt(WorldTime),Phase.TrackerMaxLeadSeconds);
+                From.Velocity=FBarrageSimulation::SteerToward(From.Velocity,From.Center,
+                    Aim,Phase.TrackerTurnRateDegrees,Span);
+            }
+            From.Center+=From.Velocity*Span;
+            return From;
+        };
+        while(Frames.Num()<=FullSteps)
+        {
+            const int32 Completed=Frames.Num()-1;
+            Frames.Add(Advance(Frames.Last(),PhaseStart+Completed*Fixed,Fixed));
+        }
+        FTrackedGroupFrame Result=Frames[FullSteps];
+        const double Remainder=FMath::Max(0.0,Elapsed-double(FullSteps)*Fixed);
+        if(Remainder>1.e-9) Result=Advance(Result,PhaseStart+double(FullSteps)*Fixed,Remainder);
+        return Result;
+    };
+    auto EvaluateIndependentPhases = [&](FVector Position, FVector Velocity, double Cursor, int32 FirstPhase, double InitialDistance = 0.0, double EndAgeOverride = -1.0) -> FVector
+    {
+        // The compiled interpreter owns ordinary Motion and the independent
+        // portion of standalone Orbit. External provider gravity and impacts
+        // remain deliberately PIE-only.
+        const double EndMotionAge=EndAgeOverride>=0.0?EndAgeOverride:Age;
+        const double MotionTimeOrigin=P.FireTime-double(P.GroupClockOffsetSeconds);
+        double Traveled = InitialDistance;
+        FVector Facing = P.Direction.GetSafeNormal(UE_SMALL_NUMBER, FVector::ForwardVector);
+        for (int32 PhaseIndex = FirstPhase; PhaseIndex < P.MotionProgram.NumPhases && Cursor < EndMotionAge - 1.e-9; ++PhaseIndex)
+        {
+            const FBarrageMotionPhase& Phase = P.MotionProgram.Phases[PhaseIndex];
+            if (PhaseIndex > FirstPhase && !Phase.bStationary)
+            {
+                const FBarrageMotionPhase& Previous = P.MotionProgram.Phases[PhaseIndex - 1];
+                if (Previous.ExitSpeedPolicy != EBarrageTransitionSpeedPolicy::PreserveVelocity)
+                    Velocity = BarrageApplyExitSpeedPolicy(Previous.bStationary ? Facing : Velocity, Facing,
+                        Previous.ExitSpeedPolicy, P.ReleaseSpeed, Previous.ExitCustomSpeedCmPerSecond) * Phase.SpeedMultiplier;
+                else if (Previous.bStationary)
+                    Velocity = Facing * P.ReleaseSpeed * Phase.SpeedMultiplier;
+                else if (Velocity.IsNearlyZero())
+                    Velocity = P.Direction * P.ReleaseSpeed * Phase.SpeedMultiplier;
+                else Velocity *= Phase.SpeedMultiplier / Previous.SpeedMultiplier;
+            }
+            if (Phase.bStationary) Velocity = FVector::ZeroVector;
+            const double PhaseStartAge = PhaseIndex>0 && P.MotionProgram.Phases[PhaseIndex-1].TransitionCondition==EBarrageMotionTransitionCondition::Age
+                ? double(P.MotionProgram.Phases[PhaseIndex-1].EndAgeSeconds) : Cursor;
+            const double GroupRate=FMath::DegreesToRadians(double(Phase.TurnRateDegrees));
+            const FVector GroupAxis=P.OrbitAxis.GetSafeNormal(UE_SMALL_NUMBER,FVector::UpVector);
+            const FVector GroupEntryCenter=Phase.bGroupOrbit
+                ? SharedPhaseCenter(Phase,PhaseIndex,PhaseStartAge,Cursor).Center : FVector::ZeroVector;
+            const FVector GroupOffset=Phase.bGroupOrbit
+                ? FQuat(GroupAxis,-GroupRate*FMath::Max(0.0,Cursor-PhaseStartAge)).RotateVector(Position-GroupEntryCenter)
+                : FVector::ZeroVector;
+            if(Phase.bGroupOrbit) Traveled=0.0; // group-scoped reference distance epoch
+            // Re-enter an independent orbit at the exact current phase boundary.
+            // This center is local to this phase, so repeated orbits never
+            // accidentally reuse the original spawn anchor.
+            const double OrbitRate = FMath::DegreesToRadians(double(Phase.TurnRateDegrees) * double(Phase.SpeedMultiplier));
+            const FVector OrbitAxis = P.OrbitAxis.GetSafeNormal(UE_SMALL_NUMBER, FVector::UpVector);
+            FVector OrbitCenterVelocity = Phase.Mode == EBarrageMotionMode::PrescribedOrbit && Phase.bTracker
+                ? Velocity * 0.5 : FVector::ZeroVector;
+            FVector PhaseOrbitCenter = PhaseIndex == 0 && Phase.Mode == EBarrageMotionMode::PrescribedOrbit
+                ? P.OrbitCenter
+                : (Phase.Mode == EBarrageMotionMode::PrescribedOrbit && FMath::Abs(OrbitRate) > 1.e-9
+                    ? Position - FVector::CrossProduct(Velocity - OrbitCenterVelocity, OrbitAxis) / OrbitRate : Position);
+            if (Phase.Mode == EBarrageMotionMode::PrescribedOrbit && FMath::Abs(OrbitRate) <= 1.e-9)
+                Velocity = FVector::ZeroVector;
+            FVector Acceleration = FVector::ZeroVector;
+            if (!Phase.bIgnoreGravity && !Phase.bStationary && Phase.Mode != EBarrageMotionMode::CurvedFlight)
+            {
+                if (P.ReleaseGravityMode == EBarrageGravityMode::Constant) Acceleration = P.ConstantAcceleration;
+                else if (P.ReleaseGravityMode == EBarrageGravityMode::World) Acceleration = GetPreviewWorldGravity();
+            }
+            // Tracker is a *history-dependent* steering operation. Evaluating one
+            // giant age-sized steering step produces a different trajectory at
+            // every requested timeline position and can appear to teleport.
+            // Reconstruct the trajectory with fixed substeps, sampling the target
+            // at each substep boundary. Untargeted phases keep the analytic path.
+            double PhaseEndAge = PhaseIndex + 1 < P.MotionProgram.NumPhases &&
+                Phase.TransitionCondition != EBarrageMotionTransitionCondition::Distance
+                ? FMath::Min(EndMotionAge, double(Phase.EndAgeSeconds)) : EndMotionAge;
+            if (Phase.bGroupOrbit)
+            {
+                double ReleaseDelay=Phase.GroupReleaseSeconds>0.f?double(Phase.GroupReleaseSeconds):DBL_MAX;
+                if(Phase.GroupReleaseRevolutions>0.f && !FMath::IsNearlyZero(Phase.TurnRateDegrees))
+                    ReleaseDelay=FMath::Min(ReleaseDelay,360.0*double(Phase.GroupReleaseRevolutions)/
+                        FMath::Abs(double(Phase.TurnRateDegrees)));
+                if(ReleaseDelay<DBL_MAX) PhaseEndAge=FMath::Min(PhaseEndAge,PhaseStartAge+ReleaseDelay);
+            }
+            const bool bDistanceTransition = PhaseIndex + 1 < P.MotionProgram.NumPhases &&
+                Phase.TransitionCondition == EBarrageMotionTransitionCondition::Distance && !Phase.bStationary;
+            while (Cursor < PhaseEndAge - 1.e-9)
+            {
+                double Span = PhaseEndAge - Cursor;
+                if (Phase.bTracker && P.bHasTrackerTarget)
+                    Span = FMath::Min(Span, 1.0 / 60.0);
+                if (bDistanceTransition)
+                {
+                    const double Required = double(Phase.EndDistanceCm) - Traveled;
+                    if (Required <= 1.e-8) break;
+                    auto Length = [&](double T) -> double
+                    {
+                        if (Phase.bGroupOrbit)
+                            return double(P.GroupReferenceRadiusCm) * FMath::Abs(GroupRate) * T;
+                        if (Phase.Mode == EBarrageMotionMode::PrescribedOrbit)
+                            return FVector::CrossProduct(OrbitAxis, Position - PhaseOrbitCenter).Size() *
+                                FMath::Abs(OrbitRate) * T;
+                        if (Phase.Mode == EBarrageMotionMode::CurvedFlight)
+                            return Velocity.Size() * T;
+                        return FBarrageSimulation::IntegrateTravelDistance(Velocity, Acceleration, T);
+                    };
+                    if (Length(Span) >= Required)
+                    {
+                        double Low = 0.0, High = Span;
+                        for (int32 Iter = 0; Iter < 32; ++Iter)
+                        {
+                            const double Mid = (Low + High) * 0.5;
+                            if (Length(Mid) >= Required) High = Mid;
+                            else Low = Mid;
+                        }
+                        Span = High;
+                    }
+                }
+                if (Span <= 1.e-9) break;
+                if (Phase.bStationary && Phase.bTracker && P.bHasTrackerTarget)
+                {
+                    // Match the runtime's independent facing state while the
+                    // projectile has zero velocity. The last heading becomes the
+                    // next phase's launch direction.
+                    const double SampleTime = MotionTimeOrigin + Cursor + Span;
+                    const FVector Aim = Target.bEnabled ? Target.PositionAt(SampleTime) : P.TrackerTargetPosition;
+                    Facing = FBarrageSimulation::SteerToward(Facing, Position, Aim,
+                        Phase.TrackerTurnRateDegrees, Span).GetSafeNormal(UE_SMALL_NUMBER, Facing);
+                }
+                if (Phase.bTracker && P.bHasTrackerTarget && !Phase.bStationary && !Phase.bGroupOrbit)
+                {
+                    const double SampleTime = MotionTimeOrigin + Cursor;
+                    FVector AimPosition = Target.bEnabled ? Target.PositionAt(SampleTime) : P.TrackerTargetPosition;
+                    if (Target.bEnabled && Phase.bTrackerPredictLead)
+                        AimPosition = FBarrageSimulation::PredictInterceptTarget(Position, Velocity.Size(),
+                            AimPosition, Target.VelocityAt(SampleTime), Phase.TrackerMaxLeadSeconds);
+                    if (Phase.Mode == EBarrageMotionMode::PrescribedOrbit)
+                        OrbitCenterVelocity = FBarrageSimulation::SteerToward(OrbitCenterVelocity,
+                            PhaseOrbitCenter, AimPosition, Phase.TrackerTurnRateDegrees, Span);
+                    else
+                        Velocity = FBarrageSimulation::SteerToward(Velocity, Position, AimPosition,
+                            Phase.TrackerTurnRateDegrees, Span);
+                }
+                const FVector BeforeVelocity = Velocity;
+                const FVector BeforePosition = Position;
+                const FVector BeforeOrbitCenter = PhaseOrbitCenter;
+                if (Phase.bGroupOrbit)
+                {
+                    const double Current=Cursor+Span;
+                    const FTrackedGroupFrame Center=SharedPhaseCenter(Phase,PhaseIndex,PhaseStartAge,Current);
+                    const FVector Offset=FQuat(GroupAxis,GroupRate*FMath::Max(0.0,Current-PhaseStartAge)).RotateVector(GroupOffset);
+                    Position=Center.Center+Offset;
+                    Velocity=Center.Velocity+FVector::CrossProduct(GroupAxis,Offset)*GroupRate;
+                }
+                else if (Phase.Mode == EBarrageMotionMode::PrescribedOrbit && !Phase.bStationary)
+                {
+                    const FVector Relative = Position - PhaseOrbitCenter;
+                    const FVector Rotated = FQuat(OrbitAxis, OrbitRate * Span).RotateVector(Relative);
+                    if (Phase.bTracker) PhaseOrbitCenter += OrbitCenterVelocity * Span;
+                    Position = PhaseOrbitCenter + Rotated;
+                    Velocity = FVector::CrossProduct(OrbitAxis, Rotated) * OrbitRate +
+                        (Phase.bTracker ? OrbitCenterVelocity : FVector::ZeroVector);
+                }
+                else if (Phase.Mode == EBarrageMotionMode::CurvedFlight && !Phase.bStationary)
+                {
+                    FVector NextVelocity;
+                    Position += FBarrageSimulation::AdvanceCurvedFlight(Velocity, P.OrbitAxis,
+                        Phase.TurnRateDegrees, Span, NextVelocity);
+                    Velocity = NextVelocity;
+                }
+                else if (!Phase.bStationary)
+                {
+                    Position += Velocity * Span + Acceleration * (0.5 * Span * Span);
+                    Velocity += Acceleration * Span;
+                }
+                if (P.MotionProgram.bTracksDistance)
+                    Traveled += Phase.bStationary ? 0.0
+                        : Phase.bGroupOrbit ? double(P.GroupReferenceRadiusCm)*FMath::Abs(GroupRate)*Span
+                        : Phase.Mode == EBarrageMotionMode::PrescribedOrbit
+                            ? FVector::CrossProduct(OrbitAxis, BeforePosition - BeforeOrbitCenter).Size() *
+                                FMath::Abs(OrbitRate) * Span
+                        : Phase.Mode == EBarrageMotionMode::CurvedFlight
+                            ? BeforeVelocity.Size() * Span
+                        : FBarrageSimulation::IntegrateTravelDistance(BeforeVelocity, Acceleration, Span);
+                Cursor += Span;
+                if (bDistanceTransition && Traveled >= double(Phase.EndDistanceCm) - 1.e-7)
+                    break;
+            }
+            // Emit the transition only when this phase actually finished before
+            // the requested evaluation horizon, including Distance and NextEmission.
+            if (TraceEvents && PhaseIndex+1<P.MotionProgram.NumPhases && Cursor<EndMotionAge-1.e-8)
+            {
+                FBarragePreviewMotionEvent Event;
+                Event.Time = MotionTimeOrigin + Cursor;
+                Event.FromPhase = PhaseIndex;
+                Event.ToPhase = PhaseIndex + 1;
+                Event.Condition = Phase.TransitionCondition;
+                TraceEvents->Add(Event);
+            }
+            if (Phase.bGroupOrbit && PhaseIndex+1==P.MotionProgram.NumPhases && Cursor<EndMotionAge-1.e-9)
+                Position+=Velocity*(EndMotionAge-Cursor); // terminal Group Release continues free-flight
+            if (PhaseIndex + 1 == P.MotionProgram.NumPhases && Cursor < PhaseEndAge - 1.e-9)
+                break;
+        }
+        return Position;
+    };
     if (P.bGroupOrbit)
     {
         const FVector Axis = P.OrbitAxis.GetSafeNormal(UE_SMALL_NUMBER, FVector::UpVector);
@@ -506,101 +813,24 @@ FVector FBarragePatternPreviewModel::EvaluatePositionInternal(int32 Index, doubl
         // only the Tracker segment at fixed substeps.
         auto EvaluateReleased = [&](FVector Position, FVector Velocity, double Seconds, double StartGlobalTime) -> FVector
         {
-            if (Seconds <= 0.0) return Position;
-            const FBarrageMotionProgram& Program = P.MotionProgram;
-            const bool bHandoff = Program.NumPhases >= 2;
-            if (!bHandoff)
+            if (Seconds<=0.0) return Position;
+            const FBarrageMotionProgram& Program=P.MotionProgram;
+            if (Program.NumPhases<2)
             {
-                FVector Acceleration = FVector::ZeroVector;
-                if (P.ReleaseGravityMode == EBarrageGravityMode::Constant) Acceleration = P.ConstantAcceleration;
-                else if (P.ReleaseGravityMode == EBarrageGravityMode::World) Acceleration = GetPreviewWorldGravity();
-                return Position + Velocity * Seconds + Acceleration * (0.5 * Seconds * Seconds);
+                FVector Acceleration=FVector::ZeroVector;
+                if(P.ReleaseGravityMode==EBarrageGravityMode::Constant) Acceleration=P.ConstantAcceleration;
+                else if(P.ReleaseGravityMode==EBarrageGravityMode::World) Acceleration=GetPreviewWorldGravity();
+                return Position+Velocity*Seconds+Acceleration*(0.5*Seconds*Seconds);
             }
-            // An attached group releases at the common group clock; from that
-            // instant the standard phase sequence operates on each projectile.
-            // Staggered members use the same global age thresholds.
-            const double GroupTimeOrigin = P.FireTime - StartClock;
-            double Clock = StartGlobalTime - GroupTimeOrigin;
-            double Cursor = 0.0;
-            double TravelDistance = 0.0;
-            int32 PhaseIndex = 1;
-            const FBarrageMotionPhase& Initial = Program.Phases[PhaseIndex];
-            Velocity = Initial.bStationary ? FVector::ZeroVector : Velocity * Initial.SpeedMultiplier;
-            while (Cursor < Seconds - 1.e-9)
-            {
-                const FBarrageMotionPhase& Phase = Program.Phases[PhaseIndex];
-                const bool bHasNext = PhaseIndex + 1 < Program.NumPhases;
-                const bool bDistance = bHasNext && Phase.TransitionCondition == EBarrageMotionTransitionCondition::Distance;
-                if (bHasNext && (bDistance
-                    ? TravelDistance >= double(Phase.EndDistanceCm) - 1.e-7
-                    : Clock >= double(Phase.EndAgeSeconds) - 1.e-8))
-                {
-                    const FBarrageMotionPhase& Next = Program.Phases[++PhaseIndex];
-                    if (Next.bStationary) Velocity = FVector::ZeroVector;
-                    else if (Phase.bStationary || Velocity.IsNearlyZero())
-                        Velocity = P.Direction * P.ReleaseSpeed * Next.SpeedMultiplier;
-                    else Velocity *= Next.SpeedMultiplier / Phase.SpeedMultiplier;
-                    continue;
-                }
-                double Span = Seconds - Cursor;
-                if (bHasNext && !bDistance)
-                    Span = FMath::Min(Span, FMath::Max(0.0, double(Phase.EndAgeSeconds) - Clock));
-                if (Phase.bTracker && P.bHasTrackerTarget) Span = FMath::Min(Span, 1.0 / 60.0);
-                FVector Acceleration = FVector::ZeroVector;
-                if (!Phase.bStationary && !Phase.bIgnoreGravity && Phase.Mode != EBarrageMotionMode::CurvedFlight)
-                {
-                    if (P.ReleaseGravityMode == EBarrageGravityMode::Constant) Acceleration = P.ConstantAcceleration;
-                    else if (P.ReleaseGravityMode == EBarrageGravityMode::World) Acceleration = GetPreviewWorldGravity();
-                }
-                if (bDistance && !Phase.bStationary)
-                {
-                    const double RemainingDistance = double(Phase.EndDistanceCm) - TravelDistance;
-                    auto Length = [&](double T) -> double
-                    {
-                        return Phase.Mode == EBarrageMotionMode::CurvedFlight ? Velocity.Size() * T
-                            : FBarrageSimulation::IntegrateTravelDistance(Velocity, Acceleration, T);
-                    };
-                    if (Length(Span) >= RemainingDistance)
-                    {
-                        double Low = 0.0, High = Span;
-                        for (int32 N = 0; N < 32; ++N)
-                        {
-                            const double Mid = (Low + High) * 0.5;
-                            if (Length(Mid) >= RemainingDistance) High = Mid;
-                            else Low = Mid;
-                        }
-                        Span = High;
-                    }
-                }
-                if (Span <= 1.e-9) break;
-                if (Phase.bTracker && P.bHasTrackerTarget)
-                {
-                    const double SampleTime = StartGlobalTime + Cursor;
-                    FVector Aim = Target.bEnabled ? Target.PositionAt(SampleTime) : P.TrackerTargetPosition;
-                    if (Target.bEnabled && Phase.bTrackerPredictLead)
-                        Aim = FBarrageSimulation::PredictInterceptTarget(Position, Velocity.Size(), Aim,
-                            Target.VelocityAt(SampleTime), Phase.TrackerMaxLeadSeconds);
-                    Velocity = FBarrageSimulation::SteerToward(Velocity, Position, Aim, Phase.TrackerTurnRateDegrees, Span);
-                }
-                const FVector BeforeVelocity = Velocity;
-                if (!Phase.bStationary && Phase.Mode == EBarrageMotionMode::CurvedFlight)
-                {
-                    FVector NewVelocity;
-                    Position += FBarrageSimulation::AdvanceCurvedFlight(Velocity, Axis, Phase.TurnRateDegrees, Span, NewVelocity);
-                    Velocity = NewVelocity;
-                }
-                else if (!Phase.bStationary)
-                {
-                    Position += Velocity * Span + Acceleration * (0.5 * Span * Span);
-                    Velocity += Acceleration * Span;
-                }
-                if (Program.bTracksDistance && !Phase.bStationary)
-                    TravelDistance += Phase.Mode == EBarrageMotionMode::CurvedFlight ? BeforeVelocity.Size() * Span
-                        : FBarrageSimulation::IntegrateTravelDistance(BeforeVelocity, Acceleration, Span);
-                Cursor += Span;
-                Clock += Span;
-            }
-            return Position;
+            const double GroupStart=P.FireTime-double(P.GroupClockOffsetSeconds);
+            const double Clock=StartGlobalTime-GroupStart;
+            const double InitialDistance=Program.Phases[0].TransitionCondition==EBarrageMotionTransitionCondition::Distance
+                ? double(Program.Phases[0].EndDistanceCm) : 0.0;
+            if (!Program.Phases[1].bStationary)
+                Velocity = BarrageApplyExitSpeedPolicy(Velocity, P.Direction,
+                    Program.Phases[0].ExitSpeedPolicy, P.ReleaseSpeed,
+                    Program.Phases[0].ExitCustomSpeedCmPerSecond) * Program.Phases[1].SpeedMultiplier;
+            return EvaluateIndependentPhases(Position,Velocity,Clock,1,InitialDistance,Clock+Seconds);
         };
         if (P.GroupReleaseSeconds > 0.0f && StartClock >= double(P.GroupReleaseSeconds))
         {
@@ -609,6 +839,12 @@ FVector FBarragePatternPreviewModel::EvaluatePositionInternal(int32 Index, doubl
             const FVector Velocity = P.GroupTravelVelocity +
                 FVector::CrossProduct(Axis, CurrentOffset) * Rate;
             return EvaluateReleased(SpawnPosition, Velocity, Age, P.FireTime);
+        }
+        if (TraceEvents && P.MotionProgram.NumPhases > 1 && P.GroupReleaseSeconds > 0.0f)
+        {
+            const double Release = P.FireTime + double(P.GroupReleaseSeconds) - StartClock;
+            if (Release >= P.FireTime && Release < GlobalTime - 1.e-8)
+                TraceEvents->Add({Release, 0, 1, P.MotionProgram.Phases[0].TransitionCondition});
         }
         const FVector InitialOffset = FQuat(Axis, -Rate * StartClock).RotateVector(
             SpawnPosition - P.OrbitCenter - P.GroupTravelVelocity * StartClock);
@@ -676,120 +912,37 @@ FVector FBarragePatternPreviewModel::EvaluatePositionInternal(int32 Index, doubl
         return EvaluateReleased(Position, CenterVelocity + FVector::CrossProduct(Axis, Offset) * Rate,
             FreeSeconds, GlobalTime - FreeSeconds);
     }
-    auto EvaluateIndependentPhases = [&](FVector Position, FVector Velocity, double Cursor, int32 FirstPhase) -> FVector
-    {
-        // The compiled interpreter owns ordinary Motion and the independent
-        // portion of standalone Orbit. External provider gravity and impacts
-        // remain deliberately PIE-only.
-        double Traveled = 0.0;
-        for (int32 PhaseIndex = FirstPhase; PhaseIndex < P.MotionProgram.NumPhases && Cursor < Age - 1.e-9; ++PhaseIndex)
-        {
-            const FBarrageMotionPhase& Phase = P.MotionProgram.Phases[PhaseIndex];
-            if (PhaseIndex > FirstPhase && !Phase.bStationary)
-            {
-                const FBarrageMotionPhase& Previous = P.MotionProgram.Phases[PhaseIndex - 1];
-                if (Previous.bStationary || Velocity.IsNearlyZero())
-                    Velocity = P.Direction * P.ReleaseSpeed * Phase.SpeedMultiplier;
-                else Velocity *= Phase.SpeedMultiplier / Previous.SpeedMultiplier;
-            }
-            if (Phase.bStationary) Velocity = FVector::ZeroVector;
-            FVector Acceleration = FVector::ZeroVector;
-            if (!Phase.bIgnoreGravity && !Phase.bStationary && Phase.Mode != EBarrageMotionMode::CurvedFlight)
-            {
-                if (P.ReleaseGravityMode == EBarrageGravityMode::Constant) Acceleration = P.ConstantAcceleration;
-                else if (P.ReleaseGravityMode == EBarrageGravityMode::World) Acceleration = GetPreviewWorldGravity();
-            }
-            // Tracker is a *history-dependent* steering operation. Evaluating one
-            // giant age-sized steering step produces a different trajectory at
-            // every requested timeline position and can appear to teleport.
-            // Reconstruct the trajectory with fixed substeps, sampling the target
-            // at each substep boundary. Untargeted phases keep the analytic path.
-            const double PhaseEndAge = PhaseIndex + 1 < P.MotionProgram.NumPhases &&
-                Phase.TransitionCondition == EBarrageMotionTransitionCondition::Age
-                ? FMath::Min(Age, double(Phase.EndAgeSeconds)) : Age;
-            const bool bDistanceTransition = PhaseIndex + 1 < P.MotionProgram.NumPhases &&
-                Phase.TransitionCondition == EBarrageMotionTransitionCondition::Distance && !Phase.bStationary;
-            while (Cursor < PhaseEndAge - 1.e-9)
-            {
-                double Span = PhaseEndAge - Cursor;
-                if (Phase.bTracker && P.bHasTrackerTarget)
-                    Span = FMath::Min(Span, 1.0 / 60.0);
-                if (bDistanceTransition)
-                {
-                    const double Required = double(Phase.EndDistanceCm) - Traveled;
-                    if (Required <= 1.e-8) break;
-                    auto Length = [&](double T) -> double
-                    {
-                        return Phase.Mode == EBarrageMotionMode::CurvedFlight ? Velocity.Size() * T
-                            : FBarrageSimulation::IntegrateTravelDistance(Velocity, Acceleration, T);
-                    };
-                    if (Length(Span) >= Required)
-                    {
-                        double Low = 0.0, High = Span;
-                        for (int32 Iter = 0; Iter < 32; ++Iter)
-                        {
-                            const double Mid = (Low + High) * 0.5;
-                            if (Length(Mid) >= Required) High = Mid;
-                            else Low = Mid;
-                        }
-                        Span = High;
-                    }
-                }
-                if (Span <= 1.e-9) break;
-                if (Phase.bTracker && P.bHasTrackerTarget)
-                {
-                    const double SampleTime = P.FireTime + Cursor;
-                    FVector AimPosition = Target.bEnabled ? Target.PositionAt(SampleTime) : P.TrackerTargetPosition;
-                    if (Target.bEnabled && Phase.bTrackerPredictLead)
-                        AimPosition = FBarrageSimulation::PredictInterceptTarget(Position, Velocity.Size(),
-                            AimPosition, Target.VelocityAt(SampleTime), Phase.TrackerMaxLeadSeconds);
-                    Velocity = FBarrageSimulation::SteerToward(Velocity, Position, AimPosition,
-                        Phase.TrackerTurnRateDegrees, Span);
-                }
-                const FVector BeforeVelocity = Velocity;
-                if (Phase.Mode == EBarrageMotionMode::CurvedFlight && !Phase.bStationary)
-                {
-                    FVector NextVelocity;
-                    Position += FBarrageSimulation::AdvanceCurvedFlight(Velocity, P.OrbitAxis,
-                        Phase.TurnRateDegrees, Span, NextVelocity);
-                    Velocity = NextVelocity;
-                }
-                else if (!Phase.bStationary)
-                {
-                    Position += Velocity * Span + Acceleration * (0.5 * Span * Span);
-                    Velocity += Acceleration * Span;
-                }
-                if (P.MotionProgram.bTracksDistance)
-                    Traveled += Phase.bStationary ? 0.0 : Phase.Mode == EBarrageMotionMode::CurvedFlight
-                        ? BeforeVelocity.Size() * Span : FBarrageSimulation::IntegrateTravelDistance(BeforeVelocity, Acceleration, Span);
-                Cursor += Span;
-                if (bDistanceTransition && Traveled >= double(Phase.EndDistanceCm) - 1.e-7)
-                    break;
-            }
-            if (PhaseIndex + 1 == P.MotionProgram.NumPhases && Cursor < PhaseEndAge - 1.e-9)
-                break;
-        }
-        return Position;
-    };
     if (P.bOrbit && P.MotionProgram.NumPhases >= 2 &&
-        P.MotionProgram.Phases[0].Mode == EBarrageMotionMode::PrescribedOrbit)
+        P.MotionProgram.Phases[0].Mode == EBarrageMotionMode::PrescribedOrbit &&
+        !P.MotionProgram.Phases[0].bTracker)
     {
         const FVector Axis = P.OrbitAxis.GetSafeNormal(UE_SMALL_NUMBER, FVector::UpVector);
-        const double ReleaseAge = double(P.MotionProgram.Phases[0].EndAgeSeconds);
-        const double OrbitAge = FMath::Min(Age, ReleaseAge);
+        const FBarrageMotionPhase& OrbitPhase = P.MotionProgram.Phases[0];
         const double Rate = FMath::DegreesToRadians(double(P.OrbitDegreesPerSecond));
         const FVector Center = P.bAnchored ? P.OrbitCenter + SpawnPosition - P.RelativeAnchorOffset : P.OrbitCenter;
+        const double ArcSpeed = FVector::CrossProduct(Axis, SpawnPosition - Center).Size() * FMath::Abs(Rate);
+        const double ReleaseAge = OrbitPhase.TransitionCondition == EBarrageMotionTransitionCondition::Distance
+            ? (ArcSpeed > 1.e-9 ? double(OrbitPhase.EndDistanceCm) / ArcSpeed : DBL_MAX)
+            : double(OrbitPhase.EndAgeSeconds);
+        if (TraceEvents && FMath::IsFinite(ReleaseAge) && ReleaseAge >= 0.0 && ReleaseAge < Age - 1.e-8)
+            TraceEvents->Add({P.FireTime + ReleaseAge, 0, 1, OrbitPhase.TransitionCondition});
+        const double OrbitAge = FMath::Min(Age, ReleaseAge);
         const FVector Rotated = FQuat(Axis, Rate * OrbitAge).RotateVector(SpawnPosition - Center);
         const FVector Position = Center + Rotated;
         if (Age <= ReleaseAge) return Position;
         const FBarrageMotionPhase& Next = P.MotionProgram.Phases[1];
         const FVector Tangent = FVector::CrossProduct(Axis, Rotated) * Rate;
-        const FVector Velocity = Next.bStationary ? FVector::ZeroVector : Tangent * Next.SpeedMultiplier;
-        return EvaluateIndependentPhases(Position, Velocity, ReleaseAge, 1);
+        const FVector Velocity = Next.bStationary ? FVector::ZeroVector :
+            BarrageApplyExitSpeedPolicy(Tangent, P.Direction, OrbitPhase.ExitSpeedPolicy,
+                P.ReleaseSpeed, OrbitPhase.ExitCustomSpeedCmPerSecond) * Next.SpeedMultiplier;
+        return EvaluateIndependentPhases(Position, Velocity,
+            ReleaseAge+double(P.GroupClockOffsetSeconds),1,ArcSpeed*ReleaseAge,
+            Age+double(P.GroupClockOffsetSeconds));
     }
     if (P.MotionProgram.NumPhases > 0)
         return EvaluateIndependentPhases(SpawnPosition,
-            P.Direction * P.ReleaseSpeed * P.MotionProgram.Phases[0].SpeedMultiplier, 0.0, 0);
+            P.Direction * P.ReleaseSpeed * P.MotionProgram.Phases[0].SpeedMultiplier,
+            double(P.GroupClockOffsetSeconds), 0, 0.0, Age+double(P.GroupClockOffsetSeconds));
     if (P.MovementTransitionAgeSeconds > 0.0f && Age > P.MovementTransitionAgeSeconds)
     {
         // Analytic two-stage evaluation, using the same curved-flight primitive

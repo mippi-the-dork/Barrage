@@ -620,4 +620,36 @@ bool FBarrageEmissionDirectionSweep43::RunTest(const FString&)
     return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBarrageFormationRotation3Axis583,
+    "Barrage.Blocks.Formation.RotateXYZAndHeadingParity", BarrageBlocksTest::Flags)
+bool FBarrageFormationRotation3Axis583::RunTest(const FString&)
+{
+    FBarragePatternLayer L=BarrageBlocksTest::Layer(EBarrageFormation::Ring,8);
+    BarrageBlocksTest::Add(L,EBarrageFormationBlockKind::Generator);
+    TArray<FBarragePatternEmission> Before,After;
+    if(!TestTrue(TEXT("Generate unmodified ring"),BarrageBlocksTest::Shots(L,Before)))return false;
+    BarrageBlocksTest::Add(L,EBarrageFormationBlockKind::Rotate);
+    FBarrageFormationBlock& Rotate=L.FormationBlocks.Last();
+    Rotate.ModifierRotationDegrees=FVector(35.0,20.0,-55.0);
+    const FQuat ExpectedRotation=FRotator(20.0,-55.0,35.0).Quaternion();
+    if(!TestTrue(TEXT("Generate XYZ rotated ring"),BarrageBlocksTest::Shots(L,After)))return false;
+    if(!TestEqual(TEXT("Member count retained"),After.Num(),Before.Num()))return false;
+    for(int32 I=0;I<After.Num();++I)
+    {
+        TestTrue(TEXT("XYZ rotation transforms positions"),After[I].LocalPosition.Equals(
+            ExpectedRotation.RotateVector(Before[I].LocalPosition),0.01));
+        TestTrue(TEXT("XYZ rotation transforms headings"),After[I].LocalDirection.Equals(
+            ExpectedRotation.RotateVector(Before[I].LocalDirection),0.01));
+    }
+    Rotate.ModifierRotationDegrees=FVector::ZeroVector;
+    Rotate.ModifierAngleDegrees=90.0f;
+    if(!TestTrue(TEXT("Legacy Z rotation generates"),BarrageBlocksTest::Shots(L,After)))return false;
+    const FQuat Legacy(FVector::UpVector,FMath::DegreesToRadians(90.0));
+    TestTrue(TEXT("Legacy Z rotation remains valid"),After[0].LocalPosition.Equals(
+        Legacy.RotateVector(Before[0].LocalPosition),0.01));
+    Rotate.ModifierRotationDegrees=FVector(std::numeric_limits<double>::infinity(),0,0);
+    TestFalse(TEXT("Nonfinite XYZ rotation rejected"),BarrageBlocksTest::Shots(L,After));
+    return true;
+}
+
 #endif

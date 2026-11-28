@@ -155,7 +155,7 @@ bool FBarrage53HandoffRejection::RunTest(const FString&)
     Gate.TransitionCondition = EBarrageMotionTransitionCondition::Distance;
     Gate.TransitionDistanceCm = 100.0f;
     P->Layers[0].MotionBlocks = {Group, Gate, Movement(EBarrageMovementMode::Profile)};
-    TestFalse(TEXT("Group transition cannot use cumulative distance"),
+    TestTrue(TEXT("Group orbital Distance exit is supported"),
         FBarrageStackPrograms::CompileMotion(P->Layers[0], Out));
     Gate = Transition(0.5f);
     P->Layers[0].MotionBlocks = {Group, Gate, Movement(EBarrageMovementMode::Stationary)};

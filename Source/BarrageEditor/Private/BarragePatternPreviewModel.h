@@ -38,6 +38,7 @@ struct FBarragePreviewPoint
     float GroupTurnRateDegrees = 0.0f;
     float GroupReleaseSeconds = 0.0f;
     float GroupClockOffsetSeconds = 0.0f;
+    float GroupReferenceRadiusCm = 0.0f; // Maximum authored formation radius: shared Distance clock.
     FVector OrbitAxis = FVector::UpVector;
     double FireTime = 0.0;
     float Speed = 0.0f;
@@ -65,11 +66,21 @@ struct FBarragePreviewPoint
     bool bCurved = false;
 };
 
+// Exact phase boundaries as reached by the preview's own motion interpreter.
+// These are editor simulation events, not reconstructed from sampled derivatives.
+struct FBarragePreviewMotionEvent
+{
+    double Time = 0.0;
+    int32 FromPhase = INDEX_NONE;
+    int32 ToPhase = INDEX_NONE;
+    EBarrageMotionTransitionCondition Condition = EBarrageMotionTransitionCondition::Age;
+};
+
 class FBarragePatternPreviewModel
 {
 public:
     bool Rebuild(const UBarragePattern* Pattern, int32 MaxEmissions = 4096);
-    void SetTarget(const FBarragePreviewTarget& InTarget) { Target = InTarget; TrackedGroupPaths.Reset(); }
+    void SetTarget(const FBarragePreviewTarget& InTarget) { Target = InTarget; TrackedGroupPaths.Reset(); ReentryGroupPaths.Reset(); }
     const FBarragePreviewTarget& GetTarget() const { return Target; }
     double GetImpactTime(int32 PointIndex) const { return ImpactTimes.IsValidIndex(PointIndex) ? ImpactTimes[PointIndex] : -1.0; }
     int32 CountTargetHitsThrough(double Seconds) const;
@@ -88,12 +99,15 @@ public:
     const FBox& GetBounds(bool bFlightView) const { return bFlightView ? FlightBounds : EmissionBounds; }
     // Evaluates the trajectory of one scheduled shot (no Actor, collision or external gravity provider).
     FVector EvaluatePosition(int32 PointIndex, double GlobalTime) const;
+    // Directional preview. Stationary + Tracker turns orientation, never position.
+    FVector EvaluateFacing(int32 PointIndex, double GlobalTime) const;
+    TArray<FBarragePreviewMotionEvent> EvaluateMotionEvents(int32 PointIndex, double ThroughGlobalTime) const;
     bool IsAliveAt(int32 PointIndex, double GlobalTime) const;
     // Preview uses a fixed World gravity value; Game World gravity can differ.
     static FVector GetPreviewWorldGravity() { return FVector(0.0, 0.0, -980.0); }
 
 private:
-    FVector EvaluatePositionInternal(int32 PointIndex, double GlobalTime, int32 Depth) const;
+    FVector EvaluatePositionInternal(int32 PointIndex, double GlobalTime, int32 Depth, TArray<FBarragePreviewMotionEvent>* TraceEvents = nullptr) const;
     // Reuse the same fixed-step center path for all members of one tracked group.
     // This avoids O(projectiles * age * 60) repeated steering in large previews.
     struct FTrackedGroupFrame
@@ -102,6 +116,7 @@ private:
         FVector Velocity = FVector::ZeroVector;
     };
     mutable TMap<int32, TArray<FTrackedGroupFrame>> TrackedGroupPaths;
+    mutable TMap<int32, TArray<FTrackedGroupFrame>> ReentryGroupPaths;
     TArray<FBarragePreviewPoint> Points;
     TArray<double> ImpactTimes;
     FBarragePreviewTarget Target;

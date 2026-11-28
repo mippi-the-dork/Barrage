@@ -42,6 +42,9 @@ struct FBarrageAuthoringInteraction
     // Transition. This preserves Block identities and the adjacent Transition thresholds.
     static bool MoveMotionPhase(FBarragePatternLayer& Layer, FGuid MovementBlockId, int32 Direction);
     static bool InsertTrackerForPhase(FBarragePatternLayer& Layer, FGuid MovementBlockId);
+    // Choosing Stationary resolves an impossible Distance exit to Age without
+    // discarding the authored Age threshold. Used by UI and tests.
+    static bool SetMovementForPhase(FBarragePatternLayer& Layer, FGuid MovementBlockId, EBarrageMovementMode Mode);
     static int32 DuplicateLayer(UBarragePattern* Pattern, int32 SelectedLayer);
     static bool DeleteLayer(UBarragePattern* Pattern, int32 LayerIndex);
     static int32 ShiftLayer(UBarragePattern* Pattern, int32 LayerIndex, int32 Direction);

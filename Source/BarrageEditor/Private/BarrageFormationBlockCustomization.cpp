@@ -137,7 +137,7 @@ void FBarrageFormationBlockCustomization::CustomizeChildren(TSharedRef<IProperty
     case EBarrageFormationBlockKind::AngularGap:
         Geometry(TEXT("GapFraction"));Geometry(TEXT("AngleOffsetDegrees"));break;
     case EBarrageFormationBlockKind::Translate: Add(TEXT("ModifierOffset")); break;
-    case EBarrageFormationBlockKind::Rotate: Add(TEXT("ModifierAngleDegrees")); break;
+    case EBarrageFormationBlockKind::Rotate: Add(TEXT("ModifierRotationDegrees")); break;
     case EBarrageFormationBlockKind::Scale: Add(TEXT("ModifierScale")); break;
     case EBarrageFormationBlockKind::RadialOffset: Add(TEXT("ModifierDistanceCm")); break;
     case EBarrageFormationBlockKind::DirectionRotate: Add(TEXT("ModifierAngleDegrees")); break;

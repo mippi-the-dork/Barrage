@@ -44,3 +44,15 @@ Automation RunTests Barrage
 Iteration 30 built successfully in UE 5.8 for Barrage; the Block and Layer suites passed, and the full run reported **212/214 passed**. Iteration 32 fixes the two editor test/fixture failures and awaits native validation.
 
 See [Current Status](Docs/STATUS.md), [Stack & Block Authoring](Docs/STACK_BLOCK_AUTHORING.md), [Current Iteration](Docs/Iterations/Iteration_31.md), and [Testing](Docs/TESTING.md). Older Iteration logs are historical and may describe removed controls or assets.
+
+
+## Compatibility validation
+
+Iteration 60 adds a formal authored-configuration contract: see [Compatibility Matrix](Docs/COMPATIBILITY_MATRIX.md) and [Iteration 60 acceptance](Docs/Iterations/Iteration_60.md). The plugin remains an Unreal Engine 5.8 development candidate pending local build and native test validation.
+
+### Preview reporting (editor-only)
+
+The Pattern Editor includes a **Report** control in the lower-right of its Preview viewport. Configure visibility, sampling and output limits in **Project Settings > Plugins > Barrage**. Reports write `ProjectileTimeline.csv`, `Configuration.txt` and `Summary.txt` under `Saved/Barrage/Reports/`, with the exact deterministic editor preview assumptions. See `Docs/Iterations/Iteration_61.md`.
+
+### Iteration 63: Preview report and units
+Custom Transition Speed is entered in explicit cm/s; reports include sampled and preview-observed motion transition events for Age, Distance and Next Emission. See [Iteration 63](Docs/Iterations/Iteration_63.md).

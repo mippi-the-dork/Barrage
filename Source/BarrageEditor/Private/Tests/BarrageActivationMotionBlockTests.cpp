@@ -923,7 +923,8 @@ bool FBarrageTrackerValidation::RunTest(const FString&)
     P->Layers[0].MotionBlocks[2].BlockId=FGuid::NewGuid();
     TestFalse(TEXT("Duplicate Tracker in one phase rejected"),FBarrageStackPrograms::CompileMotion(P->Layers[0],Program));
     P->Layers[0].MotionBlocks={Movement(EBarrageMovementMode::Stationary),Tracker};
-    TestFalse(TEXT("Stationary phase cannot turn zero velocity"),FBarrageStackPrograms::CompileMotion(P->Layers[0],Program));
+    TestTrue(TEXT("Stationary Tracker may rotate facing without movement"),FBarrageStackPrograms::CompileMotion(P->Layers[0],Program));
+    TestTrue(TEXT("Stationary Tracker preserves separate facing policy"),Program.NumPhases == 1 && Program.Phases[0].bTracker && Program.Phases[0].bStationary);
     P->Layers[0].MotionBlocks={Movement(EBarrageMovementMode::Profile),Tracker};
     TestTrue(TEXT("Valid Profile Tracker"),FBarrageStackPrograms::CompileMotion(P->Layers[0],Program));
     return true;

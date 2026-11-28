@@ -75,6 +75,29 @@ bool FBarragePatternCompiler::AppendPattern(const UBarragePattern* Pattern, cons
             Shot.bStationary = E.bStationary;
             Shot.bCurved = E.bCurved;
             Shot.MotionProgram = Program;
+            double AuthoredGroupRadius = 0.0;
+            const FVector GroupAxis = WorldTransform.GetRotation().RotateVector(FVector::UpVector).GetSafeNormal();
+            for (const FBarragePatternEmission& Member : Generated)
+            {
+                const FVector MemberWorldOffset=WorldTransform.TransformVector(Member.LocalPosition);
+                const FVector Planar=MemberWorldOffset-GroupAxis*FVector::DotProduct(MemberWorldOffset,GroupAxis);
+                AuthoredGroupRadius=FMath::Max(AuthoredGroupRadius,double(Planar.Size()));
+            }
+            Shot.GroupReferenceRadiusCm = float(AuthoredGroupRadius);
+            for (int32 PhaseIndex=0; PhaseIndex<Shot.MotionProgram.NumPhases; ++PhaseIndex)
+                if (Shot.MotionProgram.Phases[PhaseIndex].bGroupOrbit)
+                    Shot.MotionProgram.Phases[PhaseIndex].GroupTravelVelocity =
+                        WorldTransform.TransformVectorNoScale(Shot.MotionProgram.Phases[PhaseIndex].GroupTravelVelocity);
+            // A later Group Orbit also owns a shared emitter invocation identity.
+            // Keep an offset from the first emission even when initial motion is
+            // independent, so joining members refer to the same group clock.
+            for (int32 PhaseIndex=1; PhaseIndex<Program.NumPhases; ++PhaseIndex)
+                if (Program.Phases[PhaseIndex].bGroupOrbit)
+                {
+                    Shot.GroupIdentity = InvocationId * 256 + LayerIndex;
+                    Shot.GroupClockOffsetSeconds = E.TimeSeconds - EarliestEmission;
+                    break;
+                }
             Shot.bHasTrackerTarget = bHasTarget;
             Shot.TrackerTargetPosition = TargetWorld;
             if (InitialMotion.Movement == EBarrageMovementMode::GroupOrbit)
@@ -99,6 +122,10 @@ bool FBarragePatternCompiler::AppendPattern(const UBarragePattern* Pattern, cons
                         Shot.GroupReleaseSeconds = float(TurnSeconds);
                 }
                 Shot.GroupClockOffsetSeconds = E.TimeSeconds - EarliestEmission;
+                // Shared orbit reference radius is chosen from the complete generated
+                // formation, not from each individual member. All members therefore
+                // cross a Distance exit at the SAME group clock, even when staggered.
+                const double GroupReferenceRadius = AuthoredGroupRadius;
                 // Group Orbit is controlled by one shared clock. A transition
                 // age on its opening phase is the age of that common formation,
                 // measured from the first emission. All members detach together,
@@ -106,7 +133,14 @@ bool FBarragePatternCompiler::AppendPattern(const UBarragePattern* Pattern, cons
                 // A previously configured time/revolution release still wins.
                 if (Program.NumPhases >= 2)
                 {
-                    const float PhaseRelease = Program.Phases[0].EndAgeSeconds;
+                    const FBarrageMotionPhase& GroupPhase = Program.Phases[0];
+                    const double ArcSpeed = GroupReferenceRadius *
+                        FMath::Abs(FMath::DegreesToRadians(double(Shot.GroupTurnRateDegrees)));
+                    const double ReleaseTime = GroupPhase.TransitionCondition == EBarrageMotionTransitionCondition::Distance
+                        ? (ArcSpeed > 1.e-9 ? double(GroupPhase.EndDistanceCm) / ArcSpeed : DBL_MAX)
+                        : double(GroupPhase.EndAgeSeconds);
+                    if (!FMath::IsFinite(ReleaseTime) || ReleaseTime > FLT_MAX) return false;
+                    const float PhaseRelease = float(ReleaseTime);
                     if (!FMath::IsFinite(PhaseRelease)) return false;
                     if (Shot.GroupReleaseSeconds <= 0.0f || PhaseRelease < Shot.GroupReleaseSeconds)
                         Shot.GroupReleaseSeconds = PhaseRelease;
@@ -123,7 +157,16 @@ bool FBarragePatternCompiler::AppendPattern(const UBarragePattern* Pattern, cons
                 // standalone orbit and orbit-to-free-flight handoffs.
                 Shot.OrbitDegreesPerSecond = InitialMotion.TurnRateDegrees * InitialMotion.SpeedMultiplier;
                 if (Program.NumPhases >= 2)
-                    Shot.OrbitReleaseAgeSeconds = Program.Phases[0].EndAgeSeconds;
+                {
+                    const FBarrageMotionPhase& First = Program.Phases[0];
+                    const double AngularRate = FMath::Abs(FMath::DegreesToRadians(double(Shot.OrbitDegreesPerSecond)));
+                    const FVector Axis = WorldTransform.GetRotation().RotateVector(FVector::UpVector).GetSafeNormal();
+                    const double Radius = FVector::CrossProduct(Axis, Shot.WorldPosition - Shot.OrbitCenter).Size();
+                    const double ArcSpeed = Radius * AngularRate;
+                    Shot.OrbitReleaseAgeSeconds = First.TransitionCondition == EBarrageMotionTransitionCondition::Distance
+                        ? (ArcSpeed > 1.e-9 ? float(double(First.EndDistanceCm) / ArcSpeed) : FLT_MAX)
+                        : First.EndAgeSeconds;
+                }
                 else
                     Shot.MotionProgram.NumPhases = 0; // standalone analytic orbit
             }
@@ -320,6 +363,31 @@ void FBarragePatternCompiler::Finalize(FBarrageActivePlayback& Out)
     for (FBarrageScheduledShot& Shot : Out.Shots)
     {
         if (Shot.AnchorIndex != INDEX_NONE) Shot.AnchorIndex = Remap.IsValidIndex(Shot.AnchorIndex) ? Remap[Shot.AnchorIndex] : INDEX_NONE;
+    }
+    // Resolve the deterministic Next Emission Motion event at compile time.
+    // Only later DISTINCT timestamps in the same Layer invocation count. Each
+    // shot carries the resolved event age, so simulation and Travel Preview
+    // consume exactly the same instruction without an extra runtime event bus.
+    struct FNextEmissionClock { double Latest=DBL_MAX; double Following=DBL_MAX; };
+    TMap<int64,FNextEmissionClock> NextClockByLayer;
+    for(int32 I=Out.Shots.Num()-1;I>=0;--I)
+    {
+        FBarrageScheduledShot& Shot=Out.Shots[I];
+        const int64 Key=(int64(Shot.InvocationId)<<32)|uint32(Shot.LayerIndex);
+        FNextEmissionClock& Clock=NextClockByLayer.FindOrAdd(Key);
+        if(Clock.Latest==DBL_MAX)Clock.Latest=Shot.FireTime;
+        else if(Shot.FireTime < Clock.Latest-1.e-7)
+        {Clock.Following=Clock.Latest;Clock.Latest=Shot.FireTime;}
+        for(int32 PhaseIndex=0;PhaseIndex+1<Shot.MotionProgram.NumPhases;++PhaseIndex)
+        {
+            FBarrageMotionPhase& Phase=Shot.MotionProgram.Phases[PhaseIndex];
+            if(Phase.TransitionCondition==EBarrageMotionTransitionCondition::NextEmission)
+            {
+                const double GroupOrigin=Shot.FireTime-double(Shot.GroupClockOffsetSeconds);
+                const double EventAge=Clock.Following<DBL_MAX?FMath::Max(0.0,Clock.Following-GroupOrigin):DBL_MAX;
+                Phase.EndAgeSeconds=EventAge<FLT_MAX?float(EventAge):FLT_MAX;
+            }
+        }
     }
     Out.SpawnedHandles.SetNum(Out.Shots.Num());
     Out.ElapsedSeconds = 0.0;

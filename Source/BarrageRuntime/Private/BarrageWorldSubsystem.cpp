@@ -525,6 +525,7 @@ FBarrageProjectileHandle UBarrageWorldSubsystem::SpawnPlaybackShot(FBarrageActiv
         Params.GroupTurnRateDegrees = Shot.GroupTurnRateDegrees;
         Params.GroupReleaseSeconds = Shot.GroupReleaseSeconds;
         Params.GroupClockOffsetSeconds = Shot.GroupClockOffsetSeconds;
+        Params.GroupReferenceRadiusCm = Shot.GroupReferenceRadiusCm;
         // Scope the center identity to the active playback as well as its
         // invocation/layer, so independent emitters cannot share a controller.
         Params.GroupIdentity = (int64(Playback.Id) << 32) | uint32(Shot.GroupIdentity);

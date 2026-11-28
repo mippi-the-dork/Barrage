@@ -6,6 +6,11 @@
 #include "BarrageEditorStyle.h"
 #include "BarragePatternParameterPolicy.h"
 #include "BarrageAuthoringInteraction.h"
+#include "BarragePreviewReport.h"
+#include "BarragePreviewReportSettings.h"
+#include "Widgets/SOverlay.h"
+#include "Misc/MessageDialog.h"
+#include "HAL/PlatformProcess.h"
 #include "SBarragePatternCanvas.h"
 #include "BarrageAssets.h"
 #include "BarrageAssetFactories.h"
@@ -241,7 +246,17 @@ TSharedRef<SDockTab> FBarragePatternAssetEditor::SpawnPreviewTab(const FSpawnTab
                 + SHorizontalBox::Slot().FillWidth(1.0f)[SNew(SSpacer)]
             ]
             + SVerticalBox::Slot().FillHeight(1.0f).Padding(4, 3)
-                [SAssignNew(Canvas, SBarragePatternCanvas).Model(PreviewModel).FlightView(bFlightView)]
+                [SNew(SOverlay)
+                    + SOverlay::Slot()
+                        [SAssignNew(Canvas, SBarragePatternCanvas).Model(PreviewModel).FlightView(bFlightView)]
+                    + SOverlay::Slot().HAlign(HAlign_Right).VAlign(VAlign_Bottom).Padding(8)
+                        [SNew(SButton)
+                            .Visibility_Lambda([] { return GetDefault<UBarragePreviewReportSettings>()->bEnablePreviewReport
+                                ? EVisibility::Visible : EVisibility::Collapsed; })
+                            .IsEnabled_Lambda([this] { return PreviewModel.IsValid() && PreviewModel->IsValid() && GetTimelineDuration()>0.0; })
+                            .Text(LOCTEXT("Report", "Report"))
+                            .ToolTipText(LOCTEXT("ReportTip", "Export the deterministic Travel Preview projectile timeline, complete authored configuration and a summary into Saved/Barrage/Reports. Configure in Project Settings > Plugins > Barrage."))
+                            .OnClicked(this, &FBarragePatternAssetEditor::ExportPreviewReport)]]
             + SVerticalBox::Slot().AutoHeight().Padding(6, 2)
                 [SNew(STextBlock).Text(this, &FBarragePatternAssetEditor::GetStatus)]
             + SVerticalBox::Slot().AutoHeight().Padding(5, 3)
@@ -298,6 +313,22 @@ TSharedRef<SDockTab> FBarragePatternAssetEditor::SpawnPreviewTab(const FSpawnTab
     ];
     SyncCanvas(); // ensure first paint uses the displayed Travel/Activation selection
     return PreviewTab;
+}
+
+FReply FBarragePatternAssetEditor::ExportPreviewReport()
+{
+    // Rebuild once to ensure this report matches the current authored asset and editor target assumptions.
+    RebuildPreview();
+    if (!Pattern.IsValid() || !PreviewModel.IsValid() || !PreviewModel->IsValid())
+    {
+        FMessageDialog::Open(EAppMsgType::Ok, LOCTEXT("ReportInvalid", "The Barrage preview is invalid. Correct the authoring errors before generating a report."));
+        return FReply::Handled();
+    }
+    const FBarragePreviewReportResult Result = FBarragePreviewReport::Write(
+        Pattern.Get(), *PreviewModel, PreviewModel->GetTimelineDuration(bFlightView), bFlightView);
+    FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(Result.Message));
+    if (Result.bSuccess) FPlatformProcess::ExploreFolder(*Result.Folder);
+    return FReply::Handled();
 }
 
 void FBarragePatternAssetEditor::SyncCanvas()
@@ -484,6 +515,107 @@ void FBarragePatternAssetEditor::AddLayerWithPreset(EBarragePatternPreset Preset
     RefreshLayerStrip();
 }
 
+// Editor-only QA recipes. Each is a normal editable Layer; no new runtime
+// preset types or serialization contracts are introduced.
+void FBarragePatternAssetEditor::AddTestingPreset(int32 Index)
+{
+    UBarragePattern* P = Pattern.Get();
+    if (!P || Index < 0 || Index >= 6) return;
+    FScopedTransaction Transaction(LOCTEXT("AddTestingLayerTransaction", "Add Barrage Testing Layer"));
+    P->Modify();
+    const int32 At = FBarrageAuthoringInteraction::InsertBlankLayerAfter(P, SelectedLayer);
+    if (At == INDEX_NONE) { Transaction.Cancel(); return; }
+    FBarragePatternLayer& L = P->Layers[At];
+    static const TCHAR* Names[] = {
+        TEXT("QA - Stationary Aim and Launch"), TEXT("QA - Orbit Distance"),
+        TEXT("QA - 3D Orbit Distance"), TEXT("QA - Group Orbit Distance"),
+        TEXT("QA - Group Orbit Reentry"), TEXT("QA - Next Emission")
+    };
+    L.Name = Names[Index];
+    L.Settings.Count = Index == 0 || Index == 5 ? 1 : 8;
+    L.Settings.Formation = Index == 0 || Index == 5 ? EBarrageFormation::Point : EBarrageFormation::Ring;
+    L.Settings.Radius = Index == 0 || Index == 5 ? 0.f : 100.f;
+    L.FormationBlocks[0].Geometry = L.Settings;
+    auto Move = [](EBarrageMovementMode Mode) {
+        FBarrageMotionBlock B; B.BlockId = FGuid::NewGuid();
+        B.Kind = EBarrageMotionBlockKind::Movement; B.Movement = Mode;
+        B.TurnRateDegrees = 90.f;
+        if (Mode == EBarrageMovementMode::GroupOrbit) B.GroupTravelVelocity = FVector(100, 0, 0);
+        return B;
+    };
+    auto Transition = [](EBarrageMotionTransitionCondition Condition, float Value) {
+        FBarrageMotionBlock B; B.BlockId = FGuid::NewGuid();
+        B.Kind = EBarrageMotionBlockKind::Transition; B.TransitionCondition = Condition;
+        if (Condition == EBarrageMotionTransitionCondition::Distance) B.TransitionDistanceCm = Value;
+        else B.TransitionAgeSeconds = Value;
+        return B;
+    };
+    L.MotionBlocks.Reset();
+    if (Index == 0)
+    {
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Stationary));
+        FBarrageMotionBlock Tracker;
+        Tracker.BlockId = FGuid::NewGuid(); Tracker.Kind = EBarrageMotionBlockKind::Tracker;
+        Tracker.TrackerTurnRateDegrees = 90.f;
+        L.MotionBlocks.Add(Tracker);
+        L.MotionBlocks.Add(Transition(EBarrageMotionTransitionCondition::Age, 2.f));
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Profile));
+    }
+    else if (Index == 1 || Index == 2 || Index == 3)
+    {
+        L.MotionBlocks.Add(Move(Index == 3 ? EBarrageMovementMode::GroupOrbit : EBarrageMovementMode::Orbit));
+        FBarrageMotionBlock OrbitExit = Transition(EBarrageMotionTransitionCondition::Distance, 100.f * PI * .5f);
+        OrbitExit.ExitSpeedPolicy = EBarrageTransitionSpeedPolicy::ProfileSpeed;
+        L.MotionBlocks.Add(OrbitExit);
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Profile));
+    }
+    else if (Index == 4)
+    {
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Profile));
+        L.MotionBlocks.Add(Transition(EBarrageMotionTransitionCondition::Age, .5f));
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::GroupOrbit));
+        FBarrageMotionBlock FirstGroupExit = Transition(EBarrageMotionTransitionCondition::Age, 1.5f);
+        FirstGroupExit.ExitSpeedPolicy = EBarrageTransitionSpeedPolicy::ProfileSpeed;
+        L.MotionBlocks.Add(FirstGroupExit);
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Curved));
+        L.MotionBlocks.Add(Transition(EBarrageMotionTransitionCondition::Age, 2.f));
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::GroupOrbit));
+        FBarrageMotionBlock SecondGroupExit = Transition(EBarrageMotionTransitionCondition::Age, 3.f);
+        SecondGroupExit.ExitSpeedPolicy = EBarrageTransitionSpeedPolicy::ProfileSpeed;
+        L.MotionBlocks.Add(SecondGroupExit);
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Profile));
+    }
+    else
+    {
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Stationary));
+        L.MotionBlocks.Add(Transition(EBarrageMotionTransitionCondition::NextEmission, 0.f));
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Profile));
+        FBarrageEmissionBlock Repeat;
+        Repeat.BlockId = FGuid::NewGuid(); Repeat.Kind = EBarrageEmissionBlockKind::Repeat;
+        Repeat.RepeatCount = 3; Repeat.IntervalSeconds = .25f;
+        L.EmissionBlocks.Add(Repeat);
+    }
+    if (Index == 2)
+    {
+        FBarrageFormationBlock Translate;
+        Translate.BlockId = FGuid::NewGuid(); Translate.Kind = EBarrageFormationBlockKind::Translate;
+        Translate.ModifierOffset = FVector(0, 0, 200);
+        L.FormationBlocks.Add(Translate);
+    }
+    if (Index == 3)
+    {
+        FBarrageEmissionBlock Stagger;
+        Stagger.BlockId = FGuid::NewGuid(); Stagger.Kind = EBarrageEmissionBlockKind::Stagger;
+        Stagger.IntervalSeconds = .0625f;
+        L.EmissionBlocks.Add(Stagger);
+    }
+    ShiftVisibilityForInsert(At);
+    SelectedLayer = At;
+    P->MarkPackageDirty(); P->PostEditChange();
+    if (Details.IsValid()) Details->ForceRefresh();
+    RebuildPreview(); RefreshLayerStrip();
+}
+
 TSharedRef<SWidget> FBarragePatternAssetEditor::MakePreviewOptionsMenu()
 {
     FMenuBuilder Menu(true, nullptr);
@@ -629,6 +761,23 @@ TSharedRef<SWidget> FBarragePatternAssetEditor::MakeAddLayerMenu()
                     FText::FromString(FBarragePatternParameterPolicy::Description(Preset)),
                     FSlateIcon(),
                     FUIAction(FExecuteAction::CreateSP(this, &FBarragePatternAssetEditor::AddLayerWithPreset, Preset)));
+            }
+        }));
+    Menu.AddSubMenu(
+        LOCTEXT("TestingPresets", "Testing"),
+        LOCTEXT("TestingPresetsTip", "Insert an editable layer configured for Barrage compatibility testing."),
+        FNewMenuDelegate::CreateLambda([this](FMenuBuilder& Submenu)
+        {
+            static const TCHAR* Names[] = {
+                TEXT("Stationary Aim and Launch"), TEXT("Orbit Distance"),
+                TEXT("3D Orbit Distance"), TEXT("Group Orbit Distance"),
+                TEXT("Group Orbit Reentry"), TEXT("Next Emission")
+            };
+            for (int32 I = 0; I < UE_ARRAY_COUNT(Names); ++I)
+            {
+                Submenu.AddMenuEntry(FText::FromString(Names[I]),
+                    LOCTEXT("TestingPresetEditTip", "Inserts a regular editable layer with test values. Adjust Profile speed and target as needed."),
+                    FSlateIcon(), FUIAction(FExecuteAction::CreateSP(this, &FBarragePatternAssetEditor::AddTestingPreset, I)));
             }
         }));
     Menu.AddSubMenu(

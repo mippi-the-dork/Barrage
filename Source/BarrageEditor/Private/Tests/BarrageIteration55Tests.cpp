@@ -100,18 +100,19 @@ bool FBarrage55OrbitValidation::RunTest(const FString&)
     using namespace BarrageIteration55;
     UBarragePattern* P = Pattern(); FBarrageMotionProgram Program;
     P->Layers[0].MotionBlocks = {Move(EBarrageMovementMode::Orbit),Distance(25),Move(EBarrageMovementMode::Profile)};
-    TestFalse(TEXT("Orbit requires first transition by Age"), FBarrageStackPrograms::CompileMotion(P->Layers[0],Program));
+    TestTrue(TEXT("Orbit supports an arc-length Distance exit"), FBarrageStackPrograms::CompileMotion(P->Layers[0],Program));
     P->Layers[0].MotionBlocks = {Move(EBarrageMovementMode::Profile),Age(.5f),Move(EBarrageMovementMode::Orbit)};
-    TestFalse(TEXT("Cannot attach a new standalone Orbit mid-flight"), FBarrageStackPrograms::CompileMotion(P->Layers[0],Program));
+    TestTrue(TEXT("Independent Orbit may now enter mid-flight"), FBarrageStackPrograms::CompileMotion(P->Layers[0],Program));
     P->Layers[0].MotionBlocks = {Move(EBarrageMovementMode::Orbit),Age(.5f),Move(EBarrageMovementMode::Profile),
         Age(1.f),Move(EBarrageMovementMode::GroupOrbit)};
-    TestFalse(TEXT("Cannot enter shared center without formation ownership"), FBarrageStackPrograms::CompileMotion(P->Layers[0],Program));
+    TestTrue(TEXT("Shared center uses the layer invocation identity"), FBarrageStackPrograms::CompileMotion(P->Layers[0],Program));
     FBarrageSpawnParams Native = OrbitParams();
     Native.MotionProgram.Phases[0].TransitionCondition = EBarrageMotionTransitionCondition::Distance;
+    Native.MotionProgram.Phases[0].TurnRateDegrees = 90.f;
     Native.MotionProgram.Phases[0].EndDistanceCm = 25.0f;
     Native.MotionProgram.bTracksDistance = true;
     FBarrageSimulation Sim;
-    TestFalse(TEXT("Native API rejects non-age orbital handoff"), Sim.Spawn(Native).IsSet());
+    TestTrue(TEXT("Native API permits arc-length orbital handoff"), Sim.Spawn(Native).IsSet());
     return true;
 }
 
@@ -292,7 +293,8 @@ bool FBarrage55OrbitTracker::RunTest(const FString&)
     if(!TestTrue(TEXT("Tracker after Orbit compiles"),FBarrageStackPrograms::CompileMotion(P->Layers[0],Program)))return false;
     TestTrue(TEXT("Tracker attaches to independent phase only"),!Program.Phases[0].bTracker&&Program.Phases[1].bTracker);
     P->Layers[0].MotionBlocks={Move(EBarrageMovementMode::Orbit),Tracker,Age(.5f),Move(EBarrageMovementMode::Profile)};
-    TestFalse(TEXT("Tracker on an anchored Orbit remains rejected"),FBarrageStackPrograms::CompileMotion(P->Layers[0],Program));
+    TestTrue(TEXT("Tracker may steer an independent orbit center"),FBarrageStackPrograms::CompileMotion(P->Layers[0],Program));
+    TestTrue(TEXT("Tracker is attached to orbital phase"),Program.Phases[0].bTracker);
     return true;
 }
 

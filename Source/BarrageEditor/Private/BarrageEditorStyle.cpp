@@ -40,6 +40,7 @@ void FBarrageEditorStyle::Register()
     AddIcon(*Style, TEXT("Barrage.Menu.Modifier"), TEXT("menu-modifier"));
     AddIcon(*Style, TEXT("Barrage.Menu.Operator"), TEXT("menu-operator"));
     AddIcon(*Style, TEXT("Barrage.Menu.Phase"), TEXT("menu-phase"));
+    AddIcon(*Style, TEXT("Barrage.Menu.Tracker"), TEXT("menu-tracker"));
     AddIcon(*Style, TEXT("Barrage.Icon.PaperPlane"), TEXT("icon-paperplane"));
     AddIcon(*Style, TEXT("Barrage.Icon.Bell"), TEXT("icon-bell"));
     AddIcon(*Style, TEXT("Barrage.Icon.Frame"), TEXT("icon-frame"));

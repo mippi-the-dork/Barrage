@@ -106,6 +106,21 @@ bool FBarrageAuthoringInteraction::MoveMotionPhase(FBarragePatternLayer& Layer, 
     return true;
 }
 
+bool FBarrageAuthoringInteraction::SetMovementForPhase(FBarragePatternLayer& Layer, FGuid MovementBlockId, EBarrageMovementMode Mode)
+{
+    const int32 Index=Layer.MotionBlocks.IndexOfByPredicate([MovementBlockId](const FBarrageMotionBlock& B)
+    {return B.BlockId==MovementBlockId && B.Kind==EBarrageMotionBlockKind::Movement;});
+    if(Index==INDEX_NONE)return false;
+    Layer.MotionBlocks[Index].Movement=Mode;
+    int32 Next=Index+1;
+    if(Layer.MotionBlocks.IsValidIndex(Next) && Layer.MotionBlocks[Next].Kind==EBarrageMotionBlockKind::Tracker)++Next;
+    if(Mode==EBarrageMovementMode::Stationary && Layer.MotionBlocks.IsValidIndex(Next) &&
+        Layer.MotionBlocks[Next].Kind==EBarrageMotionBlockKind::Transition &&
+        Layer.MotionBlocks[Next].TransitionCondition==EBarrageMotionTransitionCondition::Distance)
+        Layer.MotionBlocks[Next].TransitionCondition=EBarrageMotionTransitionCondition::Age;
+    return true;
+}
+
 bool FBarrageAuthoringInteraction::InsertTrackerForPhase(FBarragePatternLayer& Layer, FGuid MovementBlockId)
 {
     if (Layer.MotionBlocks.Num() >= FBarrageMotionProgram::MaxPhases * 3 - 1) return false;
@@ -114,7 +129,7 @@ bool FBarrageAuthoringInteraction::InsertTrackerForPhase(FBarragePatternLayer& L
     if (Index == INDEX_NONE) return false;
     const EBarrageMovementMode Mode = Layer.MotionBlocks[Index].Movement;
     if (Mode != EBarrageMovementMode::Profile && Mode != EBarrageMovementMode::Curved &&
-        Mode != EBarrageMovementMode::GroupOrbit) return false;
+        Mode != EBarrageMovementMode::Stationary && Mode != EBarrageMovementMode::GroupOrbit && Mode != EBarrageMovementMode::Orbit) return false;
     if (Layer.MotionBlocks.IsValidIndex(Index+1) && Layer.MotionBlocks[Index+1].Kind == EBarrageMotionBlockKind::Tracker)
         return false;
     FBarragePatternLayer Candidate = Layer;

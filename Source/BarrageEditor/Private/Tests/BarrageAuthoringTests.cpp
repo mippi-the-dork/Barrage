@@ -338,6 +338,40 @@ bool FBarrageTrackerPhaseInsertion50::RunTest(const FString&)
     return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBarrageStationaryTrackerMenuInsertion59,
+    "Barrage.Editor.UX.StationaryTrackerAuthoring", BarrageAuthoringTests::Flags)
+bool FBarrageStationaryTrackerMenuInsertion59::RunTest(const FString&)
+{
+    FBarragePatternLayer Layer;
+    FBarrageMotionBlock Hold;
+    Hold.Kind = EBarrageMotionBlockKind::Movement;
+    Hold.Movement = EBarrageMovementMode::Stationary;
+    Hold.BlockId = FGuid::NewGuid();
+    FBarrageMotionBlock Transition;
+    Transition.Kind = EBarrageMotionBlockKind::Transition;
+    Transition.TransitionAgeSeconds = 1.0f;
+    Transition.BlockId = FGuid::NewGuid();
+    FBarrageMotionBlock Move;
+    Move.Kind = EBarrageMotionBlockKind::Movement;
+    Move.Movement = EBarrageMovementMode::Profile;
+    Move.BlockId = FGuid::NewGuid();
+    Layer.MotionBlocks = {Hold, Transition, Move};
+    TestTrue(TEXT("Stationary accepts Tracker through normal editor insertion"),
+        FBarrageAuthoringInteraction::InsertTrackerForPhase(Layer, Hold.BlockId));
+    if (!TestEqual(TEXT("Tracker inserted after Stationary and before transition"), Layer.MotionBlocks.Num(), 4)) return false;
+    TestEqual(TEXT("Stationary block remains first"), Layer.MotionBlocks[0].BlockId, Hold.BlockId);
+    TestEqual(TEXT("Tracker is adjacent to Stationary"), Layer.MotionBlocks[1].Kind, EBarrageMotionBlockKind::Tracker);
+    TestEqual(TEXT("Original transition unchanged"), Layer.MotionBlocks[2].BlockId, Transition.BlockId);
+    TestFalse(TEXT("Duplicate Tracker is not inserted"),
+        FBarrageAuthoringInteraction::InsertTrackerForPhase(Layer, Hold.BlockId));
+    FBarrageMotionProgram Program;
+    if (!TestTrue(TEXT("Authored stationary tracking compiles"),
+        FBarrageStackPrograms::CompileMotion(Layer, Program))) return false;
+    TestTrue(TEXT("Stationary tracking is preserved"),
+        Program.NumPhases == 2 && Program.Phases[0].bStationary && Program.Phases[0].bTracker);
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBarrageMotionTrackerReorder50,
     "Barrage.Editor.UX.TrackerPhaseReorder", BarrageAuthoringTests::Flags)
 bool FBarrageMotionTrackerReorder50::RunTest(const FString&)

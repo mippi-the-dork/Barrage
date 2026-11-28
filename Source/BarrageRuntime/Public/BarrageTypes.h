@@ -55,8 +55,31 @@ UENUM(BlueprintType)
 enum class EBarrageMotionTransitionCondition : uint8
 {
     Age UMETA(DisplayName="Projectile Age"),
-    Distance UMETA(DisplayName="Travel Distance")
+    Distance UMETA(DisplayName="Travel Distance"),
+    NextEmission UMETA(DisplayName="Next Emission", ToolTip="Transition on the next distinct shot emission from this Layer invocation. When no later shot exists, remain in this phase.")
 };
+
+// Velocity transfer from a Movement Phase into the following phase.
+// Preserve is the legacy behavior for pre-62 assets.
+UENUM(BlueprintType)
+enum class EBarrageTransitionSpeedPolicy : uint8
+{
+    PreserveVelocity UMETA(DisplayName="Preserve Velocity"),
+    ProfileSpeed UMETA(DisplayName="Profile Speed"),
+    CustomSpeed UMETA(DisplayName="Custom Speed")
+};
+
+// Applied once at the transition boundary, before the destination phase multiplier.
+// Zero inherited speed has a well-defined fallback heading for stationary launches.
+inline FVector BarrageApplyExitSpeedPolicy(FVector InheritedVelocity, FVector FallbackHeading,
+    EBarrageTransitionSpeedPolicy Policy, float ProfileSpeed, float CustomSpeed)
+{
+    if (Policy == EBarrageTransitionSpeedPolicy::PreserveVelocity) return InheritedVelocity;
+    const float DesiredSpeed = Policy == EBarrageTransitionSpeedPolicy::ProfileSpeed ? ProfileSpeed : CustomSpeed;
+    const FVector Heading = InheritedVelocity.GetSafeNormal(UE_SMALL_NUMBER,
+        FallbackHeading.GetSafeNormal(UE_SMALL_NUMBER, FVector::ForwardVector));
+    return Heading * FMath::Max(0.0f, DesiredSpeed);
+}
 
 // Fixed-capacity compiled phase instructions. This is value data, with no per-shot
 // UObjects, virtual dispatch, dynamic allocation, or event graph evaluation.
@@ -67,8 +90,14 @@ struct BARRAGERUNTIME_API FBarrageMotionPhase
     // Cumulative path length since spawn, not displacement or phase-local distance.
     float EndDistanceCm = FLT_MAX;
     EBarrageMotionTransitionCondition TransitionCondition = EBarrageMotionTransitionCondition::Age;
+    EBarrageTransitionSpeedPolicy ExitSpeedPolicy = EBarrageTransitionSpeedPolicy::PreserveVelocity;
+    float ExitCustomSpeedCmPerSecond = 100.0f;
     EBarrageMotionMode Mode = EBarrageMotionMode::FreeFlight;
     bool bStationary = false;
+    bool bGroupOrbit = false; // Shared formation phase, may occur after independent movement.
+    FVector GroupTravelVelocity = FVector::ZeroVector; // World space after shot compilation.
+    float GroupReleaseSeconds = 0.0f;
+    float GroupReleaseRevolutions = 0.0f;
     float TurnRateDegrees = 0.0f;
     float SpeedMultiplier = 1.0f;
     bool bIgnoreGravity = false;
@@ -134,6 +163,7 @@ struct BARRAGERUNTIME_API FBarrageSpawnParams
     float GroupTurnRateDegrees = 0.0f;
     float GroupReleaseSeconds = 0.0f;
     float GroupClockOffsetSeconds = 0.0f;
+    float GroupReferenceRadiusCm = 0.0f; // Maximum authored formation radius: shared Distance clock.
     int64 GroupIdentity = INDEX_NONE;
     // Optional one-shot movement phase: hold position, then release into profile flight.
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Barrage|Movement", meta=(ClampMin="0")) float StationaryReleaseAgeSeconds = 0.0f;

@@ -107,8 +107,12 @@ private:
         float TurnRateDegrees = 0.0f;
         float ReleaseSeconds = 0.0f;
         float ClockOffsetSeconds = 0.0f;
+        float ReferenceRadiusCm = 0.0f;
         int64 Identity = INDEX_NONE;
         bool bActive = false;
+        int32 CompiledGroupPhase = INDEX_NONE;
+        bool bCompiledReleased = false;
+        double PhaseStartClock = 0.0;
     };
     TArray<FGroupOrbitMember> GroupMembers;
     // Only tracked groups allocate a shared steering state, never per-projectile Actors.
@@ -120,7 +124,9 @@ private:
         double ClockSeconds = 0.0;
     };
     TMap<int64, FTrackedGroupCenter> TrackedGroupCenters;
+    TMap<int64, FTrackedGroupCenter> ReentryGroupCenters; // Separate key namespace from opening Group Orbit
     TArray<FVector> OrbitCenters;
+    TArray<FVector> OrbitCenterVelocities; // Independent Orbit + Tracker, separate from tangential motion
     TArray<FVector> OrbitAxes;
     TArray<float> OrbitRates;
     TArray<float> OrbitReleases;

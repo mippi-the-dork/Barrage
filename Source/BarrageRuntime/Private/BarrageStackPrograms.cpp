@@ -89,11 +89,10 @@ bool FBarrageStackPrograms::CompileMotion(const FBarragePatternLayer& L, FBarrag
             if (bExpectMovement || Out.NumPhases == 0)
                 return Fail(Error, TEXT("Motion: Tracker requires a preceding Movement Phase."));
             FBarrageMotionPhase& Active = Out.Phases[Out.NumPhases - 1];
-            if (Active.bTracker || Active.Mode == EBarrageMotionMode::PrescribedOrbit)
-                return Fail(Error, TEXT("Motion: Tracker must be unique in a phase; standalone Orbit cannot track its center."));
-            if (Out.NumPhases == 1 && L.MotionBlocks[0].Movement == EBarrageMovementMode::GroupOrbit &&
-                L.MotionBlocks[0].GroupTravelVelocity.IsNearlyZero())
-                return Fail(Error, TEXT("Motion: tracked Group Orbit requires a nonzero Group Travel Velocity."));
+            if (Active.bTracker)
+                return Fail(Error, TEXT("Motion: only one Tracker may be attached to each Movement Phase."));
+            if (Active.bGroupOrbit && Active.GroupTravelVelocity.IsNearlyZero())
+                return Fail(Error, TEXT("Motion: tracked Group Orbit requires a nonzero Group Velocity in every phase."));
             if (!FMath::IsFinite(B.TrackerTurnRateDegrees) || B.TrackerTurnRateDegrees < 0.0f || B.TrackerTurnRateDegrees > 1080.0f)
                 return Fail(Error, TEXT("Motion: Tracker turn rate must be finite and within 0..1080 deg/s."));
             if (B.bTrackerPredictLead && (!FMath::IsFinite(B.TrackerMaxLeadSeconds) || B.TrackerMaxLeadSeconds < 0.01f || B.TrackerMaxLeadSeconds > 10.0f))
@@ -113,13 +112,13 @@ bool FBarrageStackPrograms::CompileMotion(const FBarragePatternLayer& L, FBarrag
             if (!FMath::IsFinite(B.TurnRateDegrees) || !FMath::IsFinite(B.SpeedMultiplier) ||
                 B.SpeedMultiplier < 0.05f || B.SpeedMultiplier > 10.0f)
                 return Fail(Error, TEXT("Motion: turn rate must be finite."));
-            // The first standalone Orbit may release into independently simulated
-            // phases. Subsequent Orbit and Group Orbit entries require reattachment
-            // semantics and remain explicitly unsupported.
-            if (B.Movement == EBarrageMovementMode::Orbit && Out.NumPhases != 0)
-                return Fail(Error, TEXT("Motion: standalone Orbit must be the first Movement Phase."));
-            if (B.Movement == EBarrageMovementMode::GroupOrbit && Out.NumPhases != 0)
-                return Fail(Error, TEXT("Motion: Group Orbit must be the first Movement Phase."));
+            // Independent Orbit may enter anywhere. A later Group Orbit uses the
+            // formation invocation identity and a shared authored center. Joining
+            // after a Distance transition would have per-projectile timing, so
+            // only a shared Age boundary is accepted for re-formation.
+            if (B.Movement == EBarrageMovementMode::GroupOrbit && Out.NumPhases != 0 &&
+                Out.Phases[Out.NumPhases - 1].TransitionCondition != EBarrageMotionTransitionCondition::Age)
+                return Fail(Error, TEXT("Motion: entering Group Orbit requires a shared Age boundary."));
             // A Group Orbit may hand off to any number of independently simulated
             // free-flight phases, including a stationary hold. The shared orbit
             // center is owned only by the first phase.
@@ -136,6 +135,11 @@ bool FBarrageStackPrograms::CompileMotion(const FBarragePatternLayer& L, FBarrag
                 : B.Movement == EBarrageMovementMode::Orbit ? EBarrageMotionMode::PrescribedOrbit
                 : EBarrageMotionMode::FreeFlight;
             Phase.bStationary = B.Movement == EBarrageMovementMode::Stationary;
+            Phase.bGroupOrbit = B.Movement == EBarrageMovementMode::GroupOrbit;
+            if (Phase.bGroupOrbit && Out.NumPhases > 1) LastDistance = 0.0f;
+            Phase.GroupTravelVelocity = B.GroupTravelVelocity;
+            Phase.GroupReleaseSeconds = B.GroupReleaseSeconds;
+            Phase.GroupReleaseRevolutions = B.GroupReleaseRevolutions;
             Phase.TurnRateDegrees = B.TurnRateDegrees;
             Phase.SpeedMultiplier = B.SpeedMultiplier;
             Phase.bIgnoreGravity = B.bIgnoreGravity;
@@ -143,11 +147,19 @@ bool FBarrageStackPrograms::CompileMotion(const FBarragePatternLayer& L, FBarrag
         else
         {
             FBarrageMotionPhase& PreviousPhase = Out.Phases[Out.NumPhases - 1];
+            if (B.ExitSpeedPolicy == EBarrageTransitionSpeedPolicy::CustomSpeed &&
+                (!FMath::IsFinite(B.ExitCustomSpeedCmPerSecond) || B.ExitCustomSpeedCmPerSecond < 0.0f))
+                return Fail(Error, TEXT("Motion: custom exit speed must be finite and nonnegative."));
+            PreviousPhase.ExitSpeedPolicy = B.ExitSpeedPolicy;
+            PreviousPhase.ExitCustomSpeedCmPerSecond = B.ExitCustomSpeedCmPerSecond;
             PreviousPhase.TransitionCondition = B.TransitionCondition;
-            if ((L.MotionBlocks[0].Movement == EBarrageMovementMode::GroupOrbit ||
-                 L.MotionBlocks[0].Movement == EBarrageMovementMode::Orbit) &&
-                Out.NumPhases == 1 && B.TransitionCondition != EBarrageMotionTransitionCondition::Age)
-                return Fail(Error, TEXT("Motion: leaving Orbit requires an Age transition; later transitions may use age or distance."));
+            // Distance is the length of the orbital arc, not displacement.
+            // A zero-rate orbit cannot accumulate it, and Stationary has no travel.
+            if (B.TransitionCondition == EBarrageMotionTransitionCondition::Distance &&
+                (PreviousPhase.Mode == EBarrageMotionMode::PrescribedOrbit ||
+                 PreviousPhase.bGroupOrbit) &&
+                FMath::IsNearlyZero(PreviousPhase.TurnRateDegrees))
+                return Fail(Error, TEXT("Motion: zero-rate Orbit cannot reach a Distance transition; use Age."));
             if (B.TransitionCondition == EBarrageMotionTransitionCondition::Age)
             {
                 if (!FMath::IsFinite(B.TransitionAgeSeconds) || B.TransitionAgeSeconds <= LastAge || B.TransitionAgeSeconds <= 0.0f)
@@ -164,6 +176,12 @@ bool FBarrageStackPrograms::CompileMotion(const FBarragePatternLayer& L, FBarrag
                 LastDistance = B.TransitionDistanceCm;
                 PreviousPhase.EndDistanceCm = LastDistance;
                 Out.bTracksDistance = true;
+            }
+            else if (B.TransitionCondition == EBarrageMotionTransitionCondition::NextEmission)
+            {
+                if (PreviousPhase.bGroupOrbit)
+                    return Fail(Error, TEXT("Motion: Group Orbit requires shared Age or Distance release, not a per-shot Next Emission event."));
+                PreviousPhase.EndAgeSeconds = FLT_MAX; // resolved per-shot after emission schedule is sorted
             }
             else return Fail(Error, TEXT("Motion: unknown Transition condition."));
         }

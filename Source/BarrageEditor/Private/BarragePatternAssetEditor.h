@@ -69,12 +69,14 @@ private:
     FText GetTimelineLabel() const;
     FReply SetPlane(int32 NewPlane);
     FReply Refresh();
+    FReply ExportPreviewReport();
     FReply FitView();
     FReply PlayPause();
     FReply Rewind();
     FReply AddLayer();
     void AddBlankLayer();
     void AddLayerWithPreset(EBarragePatternPreset Preset);
+    void AddTestingPreset(int32 Index);
     void ImportPreset(FAssetData Asset);
     FReply SaveAsPreset();
     TSharedRef<SWidget> MakeAddLayerMenu();

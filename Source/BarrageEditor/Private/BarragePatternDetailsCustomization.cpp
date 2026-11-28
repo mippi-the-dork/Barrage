@@ -88,21 +88,49 @@ namespace
     {
         TSharedRef<SVerticalBox> Rows=SNew(SVerticalBox);
         int32 NumRows=0;
+        // Motion's Tracker and Transition cards are nested by 25 Slate units.
+        // Match the full-width Phase's value-column width instead of shrinking
+        // both columns when the subordinate card is inset.
+        bool bMotionChild=false;
+        TWeakPtr<SVerticalBox> MotionStackCards;
 
         void AddWidget(const FText& Name, const TSharedRef<SWidget>& Value, const FText& Description=FText::GetEmpty(), bool bReserveResetSpace=true)
         {
             ++NumRows;
+            const TSharedRef<SWidget> LabelWidget=SNew(STextBlock).Text(Name)
+                .ToolTipText(Description.IsEmpty()?Name:Description);
+            const TSharedRef<SWidget> ValueWidget=SNew(SHorizontalBox)
+                +SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)[Value]
+                +SHorizontalBox::Slot().AutoWidth()
+                    [SNew(SBox).WidthOverride(bReserveResetSpace?24.0f:0.0f)];
+            const TSharedRef<SHorizontalBox> Columns=SNew(SHorizontalBox);
+            if (bMotionChild)
+            {
+                // Preserve the Phase's right-hand editor width. Insetting the
+                // complete card makes only the left label column 25 px narrower.
+                // Full Phase inner width = stack width - card padding (16)
+                //                          - property border padding (12).
+                const TWeakPtr<SVerticalBox> WeakCards=MotionStackCards;
+                Columns->AddSlot().FillWidth(1.0f).VAlign(VAlign_Center).Padding(0,0,8,0)[LabelWidget];
+                Columns->AddSlot().AutoWidth().VAlign(VAlign_Center)
+                    [SNew(SBox).WidthOverride_Lambda([WeakCards]() -> FOptionalSize
+                    {
+                        if (const TSharedPtr<SVerticalBox> Cards=WeakCards.Pin())
+                        {
+                            const float Width=Cards->GetCachedGeometry().GetLocalSize().X;
+                            if (Width>28.0f) return FOptionalSize((Width-28.0f)*0.61f);
+                        }
+                        return FOptionalSize(200.0f); // before the first Slate layout pass
+                    })[ValueWidget]];
+            }
+            else
+            {
+                Columns->AddSlot().FillWidth(0.39f).VAlign(VAlign_Center).Padding(0,0,8,0)[LabelWidget];
+                Columns->AddSlot().FillWidth(0.61f).VAlign(VAlign_Center)[ValueWidget];
+            }
             Rows->AddSlot().AutoHeight().Padding(FMargin(0,2))
             [SNew(SBorder).BorderImage(FBarrageEditorStyle::Brush(TEXT("Barrage.PropertyRow")))
-                .Padding(FMargin(6,4))
-                [SNew(SHorizontalBox)
-                    +SHorizontalBox::Slot().FillWidth(0.39f).VAlign(VAlign_Center).Padding(0,0,8,0)
-                        [SNew(STextBlock).Text(Name).ToolTipText(Description.IsEmpty()?Name:Description)]
-                    +SHorizontalBox::Slot().FillWidth(0.61f).VAlign(VAlign_Center)
-                        [SNew(SHorizontalBox)
-                            +SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)[Value]
-                            +SHorizontalBox::Slot().AutoWidth()
-                                [SNew(SBox).WidthOverride(bReserveResetSpace?24.0f:0.0f)]]]];
+                .Padding(FMargin(6,4))[Columns]];
         }
 
         void Add(const TSharedPtr<IPropertyHandle>& Handle, FText Label=FText::GetEmpty(),
@@ -125,6 +153,31 @@ namespace
             // Render native scalar property handles for all three vector axes.
             // This preserves property notifications, transactions, undo and units.
             TSharedRef<SWidget> ValueWidget = Property->CreatePropertyValueWidget(false);
+            // Unreal's project unit preferences may upscale cm/s to m/s. Barrage's
+            // authored Custom Speed is deliberately ALWAYS a raw cm/s field.
+            // SetValue retains the existing property's transactions and notifications.
+            if (LeafProperty && LeafProperty->GetFName() == GET_MEMBER_NAME_CHECKED(FBarrageMotionBlock, ExitCustomSpeedCmPerSecond))
+            {
+                ValueWidget = SNew(SHorizontalBox)
+                    + SHorizontalBox::Slot().FillWidth(1.0f)
+                    [SNew(SNumericEntryBox<float>)
+                        .AllowSpin(false)
+                        .MinValue(0.0f)
+                        .MinSliderValue(0.0f)
+                        .Value_Lambda([Property]() -> TOptional<float>
+                        {
+                            float Current = 0.0f;
+                            return Property->GetValue(Current) == FPropertyAccess::Success
+                                ? TOptional<float>(Current) : TOptional<float>();
+                        })
+                        .OnValueCommitted_Lambda([Property](float NewValue, ETextCommit::Type)
+                        {
+                            if (FMath::IsFinite(NewValue) && NewValue >= 0.0f)
+                                Property->SetValue(NewValue);
+                        })]
+                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(4.0f,0.0f,0.0f,0.0f)
+                    [SNew(STextBlock).Text(LOCTEXT("CustomSpeedFixedCmS", "cm/s"))];
+            }
             if (const FStructProperty* StructProperty = CastField<FStructProperty>(LeafProperty))
             {
                 if (StructProperty->Struct == TBaseStructure<FVector>::Get())
@@ -187,6 +240,33 @@ namespace
                                 })
                                 [SNew(SImage).Image(FAppStyle::GetBrush(TEXT("PropertyWindow.DiffersFromDefault")))]]],
                 Property->GetToolTipText(),false);
+        }
+
+        // Three native property-handle axis editors in one horizontal row.
+        // The red/green/blue stripes match Formation Transform and Group Velocity.
+        void AddVectorAxes(const TSharedPtr<IPropertyHandle>& Parent, const TCHAR* Field,
+            const FText& Label, TWeakPtr<IPropertyUtilities> Utilities=TWeakPtr<IPropertyUtilities>())
+        {
+            const TSharedPtr<IPropertyHandle> Vector = Parent.IsValid() ? Parent->GetChildHandle(FName(Field)) : nullptr;
+            if (!Vector.IsValid()) return;
+            const TSharedRef<SHorizontalBox> Axes=SNew(SHorizontalBox);
+            for(int32 AxisIndex=0;AxisIndex<3;++AxisIndex)
+            {
+                const FName AxisName(AxisIndex==0?TEXT("X"):AxisIndex==1?TEXT("Y"):TEXT("Z"));
+                const TSharedPtr<IPropertyHandle> Axis=Vector->GetChildHandle(AxisName);
+                if(!Axis.IsValid())continue;
+                Axes->AddSlot().FillWidth(1.0f).Padding(AxisIndex==0?0.0f:3.0f,0,0,0)
+                [SNew(SHorizontalBox)
+                    +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Fill)
+                        [SNew(SBox).WidthOverride(5.0f).HeightOverride(21.0f)
+                            [SNew(SBorder).BorderImage(FAppStyle::GetBrush(TEXT("WhiteBrush")))
+                                .BorderBackgroundColor(AxisIndex==0?FLinearColor::FromSRGBColor(FColor(0xCB,0x26,0x00)):
+                                    AxisIndex==1?FLinearColor::FromSRGBColor(FColor(0x67,0xA9,0x03)):
+                                    FLinearColor::FromSRGBColor(FColor(0x2B,0x7E,0xEC)))]]
+                    +SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
+                        [Axis->CreatePropertyValueWidget(false)]];
+            }
+            AddWidget(Label,Axes,Vector->GetToolTipText());
         }
 
         void AddChild(const TSharedPtr<IPropertyHandle>& Parent, const TCHAR* Field,
@@ -409,7 +489,7 @@ void FBarragePatternDetailsCustomization::CustomizeDetails(IDetailLayoutBuilder&
         // The override flag is an internal serialization detail, not a second designer control.
         // An untouched color follows the automatic Layer palette; editing the color takes ownership.
         const TSharedPtr<IPropertyHandle> Color=Layer->GetChildHandle(TEXT("PreviewColor"));
-        Fields.Add(Color);
+        Fields.Add(Color,LOCTEXT("ColorShortLabel","Color"));
         if(Color.IsValid())
         {
             const FSimpleDelegate MarkAuthoredColor=FSimpleDelegate::CreateLambda([WeakPattern,LayerId,OnEdited=OnEdited]()
@@ -488,12 +568,12 @@ void FBarragePatternDetailsCustomization::CustomizeDetails(IDetailLayoutBuilder&
                                                 if(Source.LayerId==B->SourceLayerId) return FText::FromString(Source.Name);
                                 return LOCTEXT("ChooseSource", "Choose source");
                             })];
-                        Fields.AddWidget(LOCTEXT("SourceLayer", "Source Layer"),SourcePicker);
+                        Fields.AddWidget(LOCTEXT("SourceLayer", "Source"),SourcePicker);
                     }
                 }
                 else if(Block.Kind==EBarrageActivationBlockKind::Filter)
                 {
-                    Fields.AddWidget(LOCTEXT("ActivationFilterMode","Condition"),
+                    Fields.AddWidget(LOCTEXT("ActivationFilterMode","Filter"),
                         SNew(STextBlock).Text(LOCTEXT("EveryNthFilter","Every Nth Activation")),
                         LOCTEXT("EveryNthDescription","Pass the first, then every Nth activation. Scheduled Any/All triggers and runtime event triggers are supported; event counts are maintained per event rule."));
                     Fields.AddChild(Handle,TEXT("EveryNth"));
@@ -503,7 +583,7 @@ void FBarragePatternDetailsCustomization::CustomizeDetails(IDetailLayoutBuilder&
                     Fields.AddWidget(LOCTEXT("TimingParameter","Timing"),
                         SNew(STextBlock).Text(LOCTEXT("TimingDelay","After Delay"))
                         .ToolTipText(LOCTEXT("TimingDelayTip","Wait this number of seconds after the Trigger condition is satisfied. Additional timing modes can be introduced later.")));
-                    Fields.Add(Handle->GetChildHandle(TEXT("DelaySeconds")),LOCTEXT("DelayTime","Delay (s)"));
+                    Fields.Add(Handle->GetChildHandle(TEXT("DelaySeconds")),LOCTEXT("DelayTime","Delay"));
                 }
                 FCardActions Actions;
                 Actions.bCanMoveUp=Index>0;
@@ -534,7 +614,8 @@ void FBarragePatternDetailsCustomization::CustomizeDetails(IDetailLayoutBuilder&
                 FMenuBuilder Menu(true,nullptr);
                 for(EBarrageActivationBlockKind Kind:{EBarrageActivationBlockKind::Trigger,EBarrageActivationBlockKind::Delay,EBarrageActivationBlockKind::Filter})
                 {
-                    Menu.AddMenuEntry(EnumName(StaticEnum<EBarrageActivationBlockKind>(),int64(Kind),TEXT("Block")),
+                    Menu.AddMenuEntry(Kind==EBarrageActivationBlockKind::Filter?LOCTEXT("ActivationAddFilter","Filter"):
+                        EnumName(StaticEnum<EBarrageActivationBlockKind>(),int64(Kind),TEXT("Block")),
                         FText::GetEmpty(),FSlateIcon(FBarrageEditorStyle::StyleName(), Kind==EBarrageActivationBlockKind::Trigger?TEXT("Barrage.Menu.Trigger"):
                             Kind==EBarrageActivationBlockKind::Delay?TEXT("Barrage.Menu.Delay"):TEXT("Barrage.Menu.Modifier")),FUIAction(FExecuteAction::CreateLambda([Edit,Kind]()
                         {
@@ -714,7 +795,13 @@ void FBarragePatternDetailsCustomization::CustomizeDetails(IDetailLayoutBuilder&
                     FBarrageAuthoringInteraction::CanDisableFormationGenerator(Current,BlockId));
                 using F=EBarrageFormation;
                 auto Geo=[&](const TCHAR* Field,bool bRefresh=false)
-                {Fields.AddChild(Geometry,Field,Utilities,bRefresh);};
+                {
+                    const FString Key(Field);
+                    const FText Short=Key==TEXT("AngleSpanDegrees")?LOCTEXT("ShortAngleSpan","Angle Span"):
+                        Key==TEXT("RandomSeed")?LOCTEXT("ShortGeneratorSeed","Seed"):
+                        Key==TEXT("ConeAngleDegrees")?LOCTEXT("ShortConeAngle","Cone Angle"):FText::GetEmpty();
+                    Fields.Add(Geometry.IsValid()?Geometry->GetChildHandle(FName(Field)):nullptr,Short,Utilities,bRefresh);
+                };
                 if(!bGenerator)
                 {
                     Fields.AddWidget(LOCTEXT("ModifierTypeParameter","Type"),
@@ -772,13 +859,14 @@ void FBarragePatternDetailsCustomization::CustomizeDetails(IDetailLayoutBuilder&
                 else if(Block.Kind==EBarrageFormationBlockKind::Mirror) Geo(TEXT("Length"));
                 else if(Block.Kind==EBarrageFormationBlockKind::AngularGap)
                 {Geo(TEXT("GapFraction"));Geo(TEXT("AngleOffsetDegrees"));}
-                else if(Block.Kind==EBarrageFormationBlockKind::Translate) Fields.AddChild(Handle,TEXT("ModifierOffset"));
-                else if(Block.Kind==EBarrageFormationBlockKind::Rotate) Fields.AddChild(Handle,TEXT("ModifierAngleDegrees"));
-                else if(Block.Kind==EBarrageFormationBlockKind::Scale) Fields.AddChild(Handle,TEXT("ModifierScale"));
-                else if(Block.Kind==EBarrageFormationBlockKind::RadialOffset) Fields.AddChild(Handle,TEXT("ModifierDistanceCm"));
-                else if(Block.Kind==EBarrageFormationBlockKind::DirectionRotate) Fields.AddChild(Handle,TEXT("ModifierAngleDegrees"));
+                else if(Block.Kind==EBarrageFormationBlockKind::Translate) Fields.AddVectorAxes(Handle,TEXT("ModifierOffset"),LOCTEXT("ShortOffset","Offset"));
+                else if(Block.Kind==EBarrageFormationBlockKind::Rotate) Fields.AddVectorAxes(Handle,TEXT("ModifierRotationDegrees"),LOCTEXT("ShortRotationAngle","Angle"));
+                else if(Block.Kind==EBarrageFormationBlockKind::Scale) Fields.AddVectorAxes(Handle,TEXT("ModifierScale"),LOCTEXT("ShortScale","Scale"));
+                else if(Block.Kind==EBarrageFormationBlockKind::RadialOffset) Fields.Add(Handle->GetChildHandle(TEXT("ModifierDistanceCm")),LOCTEXT("ShortDistance","Distance"));
+                else if(Block.Kind==EBarrageFormationBlockKind::DirectionRotate) Fields.Add(Handle->GetChildHandle(TEXT("ModifierAngleDegrees")),LOCTEXT("ShortHeadingAngle","Angle"));
                 else if(Block.Kind==EBarrageFormationBlockKind::PositionJitter)
-                {Fields.AddChild(Handle,TEXT("ModifierJitterCm"));Fields.AddChild(Handle,TEXT("ModifierSeed"));}
+                {Fields.AddVectorAxes(Handle,TEXT("ModifierJitterCm"),LOCTEXT("ShortJitter","Jitter"));
+                    Fields.Add(Handle->GetChildHandle(TEXT("ModifierSeed")),LOCTEXT("ShortModifierSeed","Seed"));}
                 FCardActions Actions;
                 Actions.bCanMoveUp=Index>0;
                 Actions.bCanMoveDown=Index+1<Current.FormationBlocks.Num();
@@ -841,7 +929,15 @@ void FBarragePatternDetailsCustomization::CustomizeDetails(IDetailLayoutBuilder&
         const TSharedPtr<IPropertyHandle> Settings=Layer->GetChildHandle(TEXT("Settings"));
         FCardFields Direction;
         auto AddDirection=[&](const TCHAR* Field,bool Refresh=false)
-        {Direction.AddChild(Settings,Field,Utilities,Refresh);};
+        {
+            const FString Key(Field);
+            const FText Short=Key==TEXT("DirectionAngleDegrees")?LOCTEXT("DirectionShortAngle","Angle"):
+                Key==TEXT("DirectionSpanDegrees")?LOCTEXT("DirectionShortSpan","Span"):
+                Key==TEXT("DirectionTurns")?LOCTEXT("DirectionShortTurns","Turns"):
+                Key==TEXT("DirectionConeAngleDegrees")?LOCTEXT("DirectionShortCone","Cone"):
+                Key==TEXT("bFillCone")?LOCTEXT("DirectionShortFill","Fill"):FText::GetEmpty();
+            Direction.Add(Settings.IsValid()?Settings->GetChildHandle(FName(Field)):nullptr,Short,Utilities,Refresh);
+        };
         AddDirection(TEXT("Direction"),true);
         const EBarrageDirectionMode Mode=Current.Settings.Direction;
         using D=EBarrageDirectionMode;
@@ -900,22 +996,24 @@ void FBarragePatternDetailsCustomization::CustomizeDetails(IDetailLayoutBuilder&
                                 });
                             })));
                 }
+                auto EmissionField=[&](const TCHAR* Field,const FText& Label=FText::GetEmpty())
+                {Fields.Add(Handle->GetChildHandle(FName(Field)),Label);};
                 switch(Block.Kind)
                 {
                 case EBarrageEmissionBlockKind::Stagger:Fields.AddChild(Handle,TEXT("IntervalSeconds"));break;
                 case EBarrageEmissionBlockKind::Group:
-                    Fields.AddChild(Handle,TEXT("GroupSize"));Fields.AddChild(Handle,TEXT("IntervalSeconds"));break;
+                    EmissionField(TEXT("GroupSize"),LOCTEXT("OpGroupSize","Size"));Fields.AddChild(Handle,TEXT("IntervalSeconds"));break;
                 case EBarrageEmissionBlockKind::Repeat:
-                    Fields.AddChild(Handle,TEXT("RepeatCount"));Fields.AddChild(Handle,TEXT("IntervalSeconds"));
-                    Fields.AddChild(Handle,TEXT("RotationPerRepeatDegrees"));break;
-                case EBarrageEmissionBlockKind::ArmDirections:Fields.AddChild(Handle,TEXT("ArmCount"));break;
-                case EBarrageEmissionBlockKind::Shuffle:Fields.AddChild(Handle,TEXT("RandomSeed"));break;
+                    EmissionField(TEXT("RepeatCount"),LOCTEXT("OpRepeatCount","Count"));Fields.AddChild(Handle,TEXT("IntervalSeconds"));
+                    EmissionField(TEXT("RotationPerRepeatDegrees"),LOCTEXT("OpRepeatRotation","Repeat Rotation"));break;
+                case EBarrageEmissionBlockKind::ArmDirections:EmissionField(TEXT("ArmCount"),LOCTEXT("OpArms","Arms"));break;
+                case EBarrageEmissionBlockKind::Shuffle:EmissionField(TEXT("RandomSeed"),LOCTEXT("OpSeed","Seed"));break;
                 case EBarrageEmissionBlockKind::PingPong:
                 case EBarrageEmissionBlockKind::Quantize:Fields.AddChild(Handle,TEXT("IntervalSeconds"));break;
                 case EBarrageEmissionBlockKind::TimeJitter:
-                    Fields.AddChild(Handle,TEXT("IntervalSeconds"));Fields.AddChild(Handle,TEXT("RandomSeed"));break;
-                case EBarrageEmissionBlockKind::EveryNth: Fields.AddChild(Handle,TEXT("EveryNthShot"));break;
-                case EBarrageEmissionBlockKind::DirectionSweep: Fields.AddChild(Handle,TEXT("DirectionStepDegrees"));break;
+                    Fields.AddChild(Handle,TEXT("IntervalSeconds"));EmissionField(TEXT("RandomSeed"),LOCTEXT("OpSeed","Seed"));break;
+                case EBarrageEmissionBlockKind::EveryNth: EmissionField(TEXT("EveryNthShot"),LOCTEXT("OpNumber","Number"));break;
+                case EBarrageEmissionBlockKind::DirectionSweep: EmissionField(TEXT("DirectionStepDegrees"),LOCTEXT("OpStep","Step"));break;
                 default:break;
                 }
                 FCardActions Actions;
@@ -1064,19 +1162,43 @@ void FBarragePatternDetailsCustomization::CustomizeDetails(IDetailLayoutBuilder&
                 const bool bTracker=Block.Kind==EBarrageMotionBlockKind::Tracker;
                 const bool bFirst=Index==0;
                 FCardFields Fields;
+                Fields.bMotionChild=!bMovement;
+                Fields.MotionStackCards=Items;
                 if(bMovement)
                 {
-                    Fields.Add(Handle->GetChildHandle(TEXT("Movement")),LOCTEXT("MotionPhaseKind","Kind"),Utilities,true);
-                    Fields.AddChild(Handle,TEXT("SpeedMultiplier"));
+                    Fields.AddWidget(LOCTEXT("MotionPhaseKind","Kind"),
+                        MakeKindPicker<EBarrageMovementMode>(StaticEnum<EBarrageMovementMode>(),
+                            {EBarrageMovementMode::Profile,EBarrageMovementMode::Orbit,
+                             EBarrageMovementMode::Stationary,EBarrageMovementMode::Curved,
+                             EBarrageMovementMode::GroupOrbit},
+                            TFunction<EBarrageMovementMode()>([WeakPattern,LayerId,BlockId]()
+                            {
+                                if(const UBarragePattern* P=WeakPattern.Get())
+                                    if(const FBarragePatternLayer* L=P->Layers.FindByPredicate(
+                                        [LayerId](const FBarragePatternLayer& X){return X.LayerId==LayerId;}))
+                                        if(const FBarrageMotionBlock* B=L->MotionBlocks.FindByPredicate(
+                                            [BlockId](const FBarrageMotionBlock& X){return X.BlockId==BlockId;}))
+                                            return B->Movement;
+                                return EBarrageMovementMode::Profile;
+                            }),
+                            TFunction<void(EBarrageMovementMode)>([Edit,BlockId](EBarrageMovementMode NewMode)
+                            {
+                                Edit(LOCTEXT("SetMotionPhaseMode","Set Movement Phase"),[BlockId,NewMode](FBarragePatternLayer& L)
+                                {
+                                    FBarrageAuthoringInteraction::SetMovementForPhase(L,BlockId,NewMode);
+                                });
+                            })));
+                    if(Block.Movement!=EBarrageMovementMode::Stationary)
+                        Fields.AddChild(Handle,TEXT("SpeedMultiplier"));
                     if(Block.Movement==EBarrageMovementMode::Profile)
                         Fields.AddChild(Handle,TEXT("bIgnoreGravity"));
                     if(Block.Movement==EBarrageMovementMode::GroupOrbit)
                     {
-                        Fields.AddWidget(LOCTEXT("MotionGroupVelocity","Group Velocity"),
+                        Fields.AddWidget(LOCTEXT("MotionGroupVelocity","Velocity"),
                             MakeGroupVelocityRow(BlockId),
                             LOCTEXT("MotionGroupVelocityTip","Local group center velocity (cm/s), X red, Y green, Z blue."));
                         Fields.Add(Handle->GetChildHandle(TEXT("TurnRateDegrees")),LOCTEXT("MotionTurnRate","Turn Rate"));
-                        Fields.Add(Handle->GetChildHandle(TEXT("GroupReleaseSeconds")),LOCTEXT("MotionGroupRelease","Group Release"));
+                        Fields.Add(Handle->GetChildHandle(TEXT("GroupReleaseSeconds")),LOCTEXT("MotionGroupRelease","Release Delay"));
                         Fields.AddChild(Handle,TEXT("GroupReleaseRevolutions"));
                     }
                     if(Block.Movement==EBarrageMovementMode::Curved || Block.Movement==EBarrageMovementMode::Orbit)
@@ -1084,16 +1206,85 @@ void FBarragePatternDetailsCustomization::CustomizeDetails(IDetailLayoutBuilder&
                 }
                 else if(bTracker)
                 {
-                    Fields.AddChild(Handle,TEXT("TrackerTurnRateDegrees"));
-                    Fields.AddChild(Handle,TEXT("bTrackerPredictLead"),Utilities,true);
+                    Fields.Add(Handle->GetChildHandle(TEXT("TrackerTurnRateDegrees")),LOCTEXT("TrackerShortRate","Rate"));
+                    Fields.Add(Handle->GetChildHandle(TEXT("bTrackerPredictLead")),LOCTEXT("TrackerShortPrediction","Prediction"),Utilities,true);
                     if (Block.bTrackerPredictLead)
                         Fields.AddChild(Handle,TEXT("TrackerMaxLeadSeconds"));
                 }
                 else
                 {
-                    Fields.AddChild(Handle,TEXT("TransitionCondition"));
-                    Fields.AddChild(Handle, Block.TransitionCondition==EBarrageMotionTransitionCondition::Distance
-                        ? TEXT("TransitionDistanceCm") : TEXT("TransitionAgeSeconds"));
+                    // Stationary cannot accrue path distance. Do not expose a dead
+                    // option; switching a phase to Stationary also normalizes it.
+                    EBarrageMovementMode OwnerMode=EBarrageMovementMode::Profile;
+                    for(int32 Prev=Index-1;Prev>=0;--Prev)
+                        if(Current.MotionBlocks[Prev].Kind==EBarrageMotionBlockKind::Movement)
+                        {OwnerMode=Current.MotionBlocks[Prev].Movement;break;}
+                    Fields.AddWidget(LOCTEXT("TransitionShortCondition","Condition"),
+                        MakeKindPicker<EBarrageMotionTransitionCondition>(StaticEnum<EBarrageMotionTransitionCondition>(),
+                            OwnerMode==EBarrageMovementMode::Stationary
+                                ? TArray<EBarrageMotionTransitionCondition>{EBarrageMotionTransitionCondition::Age,EBarrageMotionTransitionCondition::NextEmission}
+                                : OwnerMode==EBarrageMovementMode::GroupOrbit
+                                ? TArray<EBarrageMotionTransitionCondition>{EBarrageMotionTransitionCondition::Age,EBarrageMotionTransitionCondition::Distance}
+                                : TArray<EBarrageMotionTransitionCondition>{EBarrageMotionTransitionCondition::Age,EBarrageMotionTransitionCondition::Distance,EBarrageMotionTransitionCondition::NextEmission},
+                            TFunction<EBarrageMotionTransitionCondition()>([WeakPattern,LayerId,BlockId]()
+                            {
+                                if(const UBarragePattern* P=WeakPattern.Get())
+                                    if(const FBarragePatternLayer* L=P->Layers.FindByPredicate(
+                                        [LayerId](const FBarragePatternLayer& X){return X.LayerId==LayerId;}))
+                                        if(const FBarrageMotionBlock* B=L->MotionBlocks.FindByPredicate(
+                                            [BlockId](const FBarrageMotionBlock& X){return X.BlockId==BlockId;}))
+                                            return B->TransitionCondition;
+                                return EBarrageMotionTransitionCondition::Age;
+                            }),
+                            TFunction<void(EBarrageMotionTransitionCondition)>([Edit,BlockId](EBarrageMotionTransitionCondition NewCondition)
+                            {
+                                Edit(LOCTEXT("SetMotionTransitionCondition","Set Motion Transition Condition"),
+                                    [BlockId,NewCondition](FBarragePatternLayer& L)
+                                    {
+                                        if(FBarrageMotionBlock* B=L.MotionBlocks.FindByPredicate(
+                                            [BlockId](const FBarrageMotionBlock& X){return X.BlockId==BlockId;}))
+                                            B->TransitionCondition=NewCondition;
+                                    });
+                            })));
+                    // A policy changed in the inline selector must rebuild the
+                    // card so Custom Speed appears/disappears immediately.
+                    Fields.AddWidget(LOCTEXT("TransitionExitSpeed","Exit Speed"),
+                        MakeKindPicker<EBarrageTransitionSpeedPolicy>(StaticEnum<EBarrageTransitionSpeedPolicy>(),
+                            TArray<EBarrageTransitionSpeedPolicy>{
+                                EBarrageTransitionSpeedPolicy::PreserveVelocity,
+                                EBarrageTransitionSpeedPolicy::ProfileSpeed,
+                                EBarrageTransitionSpeedPolicy::CustomSpeed},
+                            TFunction<EBarrageTransitionSpeedPolicy()>([WeakPattern,LayerId,BlockId]()
+                            {
+                                if (const UBarragePattern* P=WeakPattern.Get())
+                                    if (const FBarragePatternLayer* L=P->Layers.FindByPredicate(
+                                        [LayerId](const FBarragePatternLayer& X){return X.LayerId==LayerId;}))
+                                        if (const FBarrageMotionBlock* B=L->MotionBlocks.FindByPredicate(
+                                            [BlockId](const FBarrageMotionBlock& X){return X.BlockId==BlockId;}))
+                                            return B->ExitSpeedPolicy;
+                                return EBarrageTransitionSpeedPolicy::PreserveVelocity;
+                            }),
+                            TFunction<void(EBarrageTransitionSpeedPolicy)>([Edit,BlockId](EBarrageTransitionSpeedPolicy NewPolicy)
+                            {
+                                Edit(LOCTEXT("SetMotionExitSpeedPolicy","Set Motion Exit Speed Policy"),
+                                    [BlockId,NewPolicy](FBarragePatternLayer& L)
+                                    {
+                                        if (FBarrageMotionBlock* B=L.MotionBlocks.FindByPredicate(
+                                            [BlockId](const FBarrageMotionBlock& X){return X.BlockId==BlockId;}))
+                                            B->ExitSpeedPolicy=NewPolicy;
+                                    });
+                            })));
+                    if (Block.ExitSpeedPolicy == EBarrageTransitionSpeedPolicy::CustomSpeed)
+                        Fields.Add(Handle->GetChildHandle(TEXT("ExitCustomSpeedCmPerSecond")),LOCTEXT("TransitionCustomSpeed","Custom Speed"));
+                    if(Block.TransitionCondition==EBarrageMotionTransitionCondition::NextEmission)
+                        Fields.AddWidget(LOCTEXT("NextEmissionEventLabel","Event"),
+                            SNew(STextBlock).Text(LOCTEXT("NextEmissionEventValue","Next shot in this Layer"))
+                                .ToolTipText(LOCTEXT("NextEmissionEventTip","Wait for the next distinct scheduled emission in this Layer invocation. If no future emission exists, the phase remains active.")));
+                    else
+                        Fields.Add(Handle->GetChildHandle(Block.TransitionCondition==EBarrageMotionTransitionCondition::Distance
+                            ? TEXT("TransitionDistanceCm") : TEXT("TransitionAgeSeconds")),
+                            Block.TransitionCondition==EBarrageMotionTransitionCondition::Distance
+                            ? LOCTEXT("TransitionShortDistance","Distance") : LOCTEXT("TransitionShortAge","Age"));
                 }
                 FCardActions Actions;
                 int32 MovementOrdinal=0, MovementCount=0;
@@ -1130,8 +1321,10 @@ void FBarragePatternDetailsCustomization::CustomizeDetails(IDetailLayoutBuilder&
                 const FText Title=bTracker ? LOCTEXT("TrackerCardTitle","Tracker") : bMovement
                     ? FText::Format(LOCTEXT("MovementTitle","Phase {0}"),FText::AsNumber(PhaseOrdinal))
                     : FText::Format(LOCTEXT("TransitionTitle","Transition {0}"),FText::AsNumber(PhaseOrdinal));
-                AddCard(Items,MakeCard(Prefix+TEXT("Motion.")+BlockId.ToString(),Title,
-                    bFirst?ECardGuard::Fixed:(bTracker?ECardGuard::Optional:(bMovement?ECardGuard::Optional:ECardGuard::Paired)),Fields,MoveTemp(Actions),Block.bEnabled));
+                const TSharedRef<SWidget> MotionCard=MakeCard(Prefix+TEXT("Motion.")+BlockId.ToString(),Title,
+                    bFirst?ECardGuard::Fixed:(bTracker?ECardGuard::Optional:(bMovement?ECardGuard::Optional:ECardGuard::Paired)),Fields,MoveTemp(Actions),Block.bEnabled);
+                if (bMovement) AddCard(Items,MotionCard);
+                else Items->AddSlot().AutoHeight().Padding(FMargin(25.0f,0.0f,0.0f,8.0f))[MotionCard];
             }
         const TArray<FBarrageMotionBlock> MotionMenuBlocks = Current.MotionBlocks;
         const TSharedRef<SWidget> Add=SNew(SComboButton)
@@ -1173,7 +1366,8 @@ void FBarragePatternDetailsCustomization::CustomizeDetails(IDetailLayoutBuilder&
                     if (Phase.Kind != EBarrageMotionBlockKind::Movement) continue;
                     ++PhaseNumber;
                     if (Phase.Movement != EBarrageMovementMode::Profile && Phase.Movement != EBarrageMovementMode::Curved &&
-                        Phase.Movement != EBarrageMovementMode::GroupOrbit)
+                        Phase.Movement != EBarrageMovementMode::Stationary && Phase.Movement != EBarrageMovementMode::GroupOrbit &&
+                        Phase.Movement != EBarrageMovementMode::Orbit)
                         continue;
                     const FGuid PhaseId = Phase.BlockId;
                     const int32 PhaseIndex = MotionMenuBlocks.IndexOfByPredicate([PhaseId](const FBarrageMotionBlock& Block)
@@ -1183,7 +1377,7 @@ void FBarragePatternDetailsCustomization::CustomizeDetails(IDetailLayoutBuilder&
                     Menu.AddMenuEntry(
                         FText::Format(LOCTEXT("AddTrackerToPhase","Tracker on Phase {0}"),FText::AsNumber(PhaseNumber)),
                         LOCTEXT("AddTrackerToPhaseTip","Insert a Tracker immediately after this Movement Phase, preserving the adjoining Transition."),
-                        FSlateIcon(FBarrageEditorStyle::StyleName(),TEXT("Barrage.Menu.Phase")),
+                        FSlateIcon(FBarrageEditorStyle::StyleName(),TEXT("Barrage.Menu.Tracker")),
                         FUIAction(FExecuteAction::CreateLambda([Edit,PhaseId]()
                         {
                             Edit(LOCTEXT("AddTrackerTx","Add Tracker"),[PhaseId](FBarragePatternLayer& L)

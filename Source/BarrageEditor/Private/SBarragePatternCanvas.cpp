@@ -318,19 +318,35 @@ int32 SBarragePatternCanvas::OnPaint(const FPaintArgs&, const FGeometry& Geo,
             Stroke(V, End, FLinearColor(Color.R,Color.G,Color.B,Color.A * 0.68f),
                 bActive ? 1.3f : 0.8f, LayerId + 1);
         }
-        const float CrossSize = bActive ? 4.5f : 2.5f;
-        Stroke(V + FVector2D(-CrossSize,-CrossSize), V + FVector2D(CrossSize,CrossSize), Color,
-            bActive ? 2.0f : 1.0f, LayerId + 2);
-        Stroke(V + FVector2D(-CrossSize,CrossSize), V + FVector2D(CrossSize,-CrossSize), Color,
-            bActive ? 2.0f : 1.0f, LayerId + 2);
+        if (!bFlightView || bAlive)
+        {
+            // One oriented triangle identifies both projectile position and facing.
+            // X is reserved for actual impact markers, never ordinary projectiles.
+            // In a head-on 3D projection use a stable screen-space orientation.
+            FVector Facing = P.Direction;
+            if (bFlightView && bAlive && I < 320)
+                Facing = Model->EvaluateFacing(I, Time);
+            FVector2D ScreenDirection = Screen(Current + Facing * 24.0) - V;
+            FVector2D Unit = ScreenDirection.GetSafeNormal();
+            if (Unit.IsNearlyZero()) Unit = FVector2D(0.0, -1.0);
+            const FVector2D Perp(-Unit.Y, Unit.X);
+            const float Length = bActive ? 8.0f : 5.0f;
+            const float HalfWidth = bActive ? 4.5f : 3.0f;
+            const FVector2D Tip = V + Unit * Length;
+            const FVector2D Left = V - Unit * Length * 0.6 + Perp * HalfWidth;
+            const FVector2D Right = V - Unit * Length * 0.6 - Perp * HalfWidth;
+            Stroke(Tip, Left, Color, bActive ? 1.8f : 1.1f, LayerId + 2);
+            Stroke(Left, Right, Color, bActive ? 1.8f : 1.1f, LayerId + 2);
+            Stroke(Right, Tip, Color, bActive ? 1.8f : 1.1f, LayerId + 2);
+        }
         const double ImpactTime = Model->GetImpactTime(I);
         if (bFlightView && ImpactTime >= 0.0 && Time >= ImpactTime && Time - ImpactTime < 0.20)
         {
             const FVector2D ImpactScreen = Screen(Model->EvaluatePosition(I, ImpactTime));
             const float Flash = 7.0f + static_cast<float>((Time - ImpactTime) * 20.0);
-            Stroke(ImpactScreen + FVector2D(-Flash,0), ImpactScreen + FVector2D(Flash,0),
+            Stroke(ImpactScreen + FVector2D(-Flash,-Flash), ImpactScreen + FVector2D(Flash,Flash),
                 FLinearColor(1.0f,0.32f,0.16f,1.0f), 2.0f, LayerId+3);
-            Stroke(ImpactScreen + FVector2D(0,-Flash), ImpactScreen + FVector2D(0,Flash),
+            Stroke(ImpactScreen + FVector2D(-Flash,Flash), ImpactScreen + FVector2D(Flash,-Flash),
                 FLinearColor(1.0f,0.32f,0.16f,1.0f), 2.0f, LayerId+3);
         }
     }
