@@ -19,6 +19,7 @@
 #include "Widgets/Input/SComboButton.h"
 #include "Widgets/Input/SNumericEntryBox.h"
 #include "Widgets/Input/NumericTypeInterface.h"
+#include "BarrageFixedSpeedNumericInterface.h"
 #include "Math/UnitConversion.h"
 #include "Widgets/Input/NumericUnitTypeInterface.inl"
 #include "Widgets/Layout/SScrollBox.h"
@@ -158,25 +159,26 @@ namespace
             // SetValue retains the existing property's transactions and notifications.
             if (LeafProperty && LeafProperty->GetFName() == GET_MEMBER_NAME_CHECKED(FBarrageMotionBlock, ExitCustomSpeedCmPerSecond))
             {
-                ValueWidget = SNew(SHorizontalBox)
-                    + SHorizontalBox::Slot().FillWidth(1.0f)
-                    [SNew(SNumericEntryBox<float>)
-                        .AllowSpin(false)
-                        .MinValue(0.0f)
-                        .MinSliderValue(0.0f)
-                        .Value_Lambda([Property]() -> TOptional<float>
-                        {
-                            float Current = 0.0f;
-                            return Property->GetValue(Current) == FPropertyAccess::Success
-                                ? TOptional<float>(Current) : TOptional<float>();
-                        })
-                        .OnValueCommitted_Lambda([Property](float NewValue, ETextCommit::Type)
-                        {
-                            if (FMath::IsFinite(NewValue) && NewValue >= 0.0f)
-                                Property->SetValue(NewValue);
-                        })]
-                    + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(4.0f,0.0f,0.0f,0.0f)
-                    [SNew(STextBlock).Text(LOCTEXT("CustomSpeedFixedCmS", "cm/s"))];
+                ValueWidget = SNew(SNumericEntryBox<float>)
+                    .AllowSpin(false)
+                    .MinValue(0.0f)
+                    .MinSliderValue(0.0f)
+                    .TypeInterface(MakeShared<FBarrageFixedCmPerSecondNumericInterface>())
+                    .Value_Lambda([Property]() -> TOptional<float>
+                    {
+                        float Current = 0.0f;
+                        return Property->GetValue(Current) == FPropertyAccess::Success
+                            ? TOptional<float>(Current) : TOptional<float>();
+                    })
+                    .OnValueCommitted_Lambda([Property](float NewValue, ETextCommit::Type)
+                    {
+                        if (FMath::IsFinite(NewValue) && NewValue >= 0.0f)
+                            Property->SetValue(NewValue);
+                    })
+                    // The custom numeric interface appends " cm/s" to the field's
+                    // displayed text; unlike .Label(), this is a trailing suffix.
+                    // No project-dependent unit conversion occurs.
+                    ;
             }
             if (const FStructProperty* StructProperty = CastField<FStructProperty>(LeafProperty))
             {

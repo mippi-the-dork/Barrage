@@ -1,4 +1,5 @@
 #include "BarrageTestPatternUtils.h"
+#include "BarrageIntegrationQAPresets.h"
 #include "Misc/AutomationTest.h"
 #include "BarrageWorldTestTarget.h"
 #include "BarrageEmitter.h"
@@ -432,4 +433,269 @@ bool FBarrageWorldEventChainPerformance::RunTest(const FString&)
     return true;
 }
 
+
+// Iteration 69: exercise the same editable QA recipes through the actual World
+// subsystem. These tests do not use the editor's approximation of world events.
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBarrage69WorldDistanceChain,
+    "Barrage.World.IntegrationQA.TwoHopDistanceChainRealWorld", BarrageWorldTests::Flags)
+bool FBarrage69WorldDistanceChain::RunTest(const FString&)
+{
+    BarrageWorldTests::FWorldFixture Fixture;
+    UBarrageWorldSubsystem* Subsystem=Fixture.GetBarrage();
+    if(!TestNotNull(TEXT("Game World subsystem"),Subsystem)) return false;
+    UBarragePattern* P=NewObject<UBarragePattern>(GetTransientPackage());
+    P->Projectile=NewObject<UBarrageProjectileProfile>(P);
+    P->Projectile->Speed=100.f;
+    P->Projectile->Lifetime=7.f;
+    P->Projectile->GravityMode=EBarrageGravityMode::None;
+    P->Projectile->CollisionMode=EBarrageCollisionMode::Disabled;
+    P->Layers=BarrageIntegrationQA::Create(2);
+    const auto Handle=Subsystem->StartPatternTracked(P,FTransform::Identity,false,FVector::ZeroVector);
+    if(!TestTrue(TEXT("Two-hop distance playback starts"),Handle.IsSet())) return false;
+    TestEqual(TEXT("Only the root exists at launch"),Subsystem->GetProjectileCount(),1);
+    for(int32 I=0;I<180;++I) Subsystem->Tick(1.f/60.f);
+    TestEqual(TEXT("Root plus six first-hop plus twelve second-hop live"),Subsystem->GetProjectileCount(),19);
+    for(int32 I=0;I<30;++I) Subsystem->Tick(1.f/60.f);
+    TestEqual(TEXT("Two-hop triggers do not repeat"),Subsystem->GetProjectileCount(),19);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBarrage69WorldAllGate,
+    "Barrage.World.IntegrationQA.ScheduledAllGateActualPlayback", BarrageWorldTests::Flags)
+bool FBarrage69WorldAllGate::RunTest(const FString&)
+{
+    BarrageWorldTests::FWorldFixture Fixture;
+    UBarrageWorldSubsystem* Subsystem=Fixture.GetBarrage();
+    if(!TestNotNull(TEXT("Game World subsystem"),Subsystem)) return false;
+    UBarragePattern* P=NewObject<UBarragePattern>(GetTransientPackage());
+    P->Projectile=NewObject<UBarrageProjectileProfile>(P);
+    P->Projectile->Speed=100.f;
+    P->Projectile->Lifetime=7.f;
+    P->Projectile->GravityMode=EBarrageGravityMode::None;
+    P->Layers=BarrageIntegrationQA::Create(3);
+    const auto Handle=Subsystem->StartPatternTracked(P,FTransform::Identity,false,FVector::ZeroVector);
+    if(!TestTrue(TEXT("Scheduled ALL playback starts"),Handle.IsSet())) return false;
+    TestEqual(TEXT("Only immediate source active at t=0"),Subsystem->GetProjectileCount(),1);
+    for(int32 I=0;I<61;++I) Subsystem->Tick(1.f/60.f);
+    TestEqual(TEXT("Second source active after one second"),Subsystem->GetProjectileCount(),2);
+    for(int32 I=0;I<30;++I) Subsystem->Tick(1.f/60.f);
+    TestEqual(TEXT("ALL gate spawns five after both sources"),Subsystem->GetProjectileCount(),7);
+    return true;
+}
+
+
+// Iteration 70. All collision fixtures are created in an isolated transient
+// Game World. The editable QA preset and this test share the same source aim.
+namespace Barrage70World
+{
+UBarragePattern* Make(int32 Index)
+{
+    auto* P=NewObject<UBarragePattern>(GetTransientPackage());
+    P->Projectile=NewObject<UBarrageProjectileProfile>(P);
+    P->Projectile->Speed=100.f;
+    P->Projectile->Lifetime=7.f;
+    P->Projectile->GravityMode=EBarrageGravityMode::None;
+    P->Projectile->CollisionMode=EBarrageCollisionMode::Disabled;
+    P->Layers=BarrageIntegrationQA::Create(Index);
+    return P;
+}
+UBarrageProjectileProfile* NoCollisionChild(UBarragePattern* P)
+{
+    auto* Child=NewObject<UBarrageProjectileProfile>(P);
+    Child->Speed=100.f;
+    Child->Lifetime=7.f;
+    Child->GravityMode=EBarrageGravityMode::None;
+    Child->CollisionMode=EBarrageCollisionMode::Disabled;
+    return Child;
+}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBarrage70CollisionActual,
+    "Barrage.World.IntegrationQA.TargetFacingImpactAndDeathActualCollision",BarrageWorldTests::Flags)
+bool FBarrage70CollisionActual::RunTest(const FString&)
+{
+    BarrageWorldTests::FWorldFixture Fixture;
+    auto* S=Fixture.GetBarrage();
+    if(!TestNotNull(TEXT("Real Game World subsystem"),S))return false;
+    auto* Target=Fixture.World->SpawnActor<ABarrageWorldTestTarget>(FVector(0,400,0),FRotator::ZeroRotator);
+    if(!TestNotNull(TEXT("Blocking target at QA aim point"),Target))return false;
+    auto* P=Barrage70World::Make(4);
+    P->Projectile->CollisionMode=EBarrageCollisionMode::Destroy;
+    P->Projectile->CollisionChannel=ECC_Visibility;
+    P->Projectile->CollisionRadius=5.f;
+    auto* Child=Barrage70World::NoCollisionChild(P);
+    P->Layers[1].Projectile=Child;
+    P->Layers[2].Projectile=Child;
+    const auto H=S->StartPatternTracked(P,FTransform::Identity,false,FVector::ZeroVector);
+    if(!TestTrue(TEXT("World collision playback starts"),H.IsSet()))return false;
+    TestEqual(TEXT("Exactly one source at t0"),S->GetProjectileCount(),1);
+    int32 Hits=0,ImpactEvents=0;
+    for(int32 I=0;I<270;++I)
+    {
+        S->Tick(1.f/60.f);
+        const auto Stats=S->GetFrameStats();
+        Hits+=Stats.CollisionHits;
+        ImpactEvents+=Stats.ImpactEvents;
+    }
+    TestEqual(TEXT("Exactly one World collision with the target"),Hits,1);
+    TestTrue(TEXT("An impact event was recorded"),ImpactEvents>=1);
+    TestEqual(TEXT("Source removed; six Impact plus four Death children remain"),S->GetProjectileCount(),10);
+    for(int32 I=0;I<25;++I) S->Tick(1.f/60.f);
+    TestEqual(TEXT("Collision/Death chains did not duplicate"),S->GetProjectileCount(),10);
+    return true;
+}
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBarrage70CollisionDisabled,
+    "Barrage.World.IntegrationQA.DisabledCollisionDoesNotInventImpactOrDeath",BarrageWorldTests::Flags)
+bool FBarrage70CollisionDisabled::RunTest(const FString&)
+{
+    BarrageWorldTests::FWorldFixture Fixture;
+    auto* S=Fixture.GetBarrage();
+    if(!TestNotNull(TEXT("World subsystem"),S))return false;
+    if(!TestNotNull(TEXT("Blocking target"),Fixture.World->SpawnActor<ABarrageWorldTestTarget>(FVector(0,400,0),FRotator::ZeroRotator)))return false;
+    auto* P=Barrage70World::Make(4);
+    if(!TestTrue(TEXT("Collision-disabled source starts"),S->StartPatternTracked(P,FTransform::Identity,false,FVector::ZeroVector).IsSet()))return false;
+    int32 Hits=0;
+    for(int32 I=0;I<270;++I) {S->Tick(1.f/60.f);Hits+=S->GetFrameStats().CollisionHits;}
+    TestEqual(TEXT("Collision-disabled source cannot register hit"),Hits,0);
+    TestEqual(TEXT("No world-only child events"),S->GetProjectileCount(),1);
+    return true;
+}
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBarrage70CollisionNoTarget,
+    "Barrage.World.IntegrationQA.DestroyCollisionWithoutTargetHasNoFalseEvents",BarrageWorldTests::Flags)
+bool FBarrage70CollisionNoTarget::RunTest(const FString&)
+{
+    BarrageWorldTests::FWorldFixture Fixture;
+    auto* S=Fixture.GetBarrage();
+    if(!TestNotNull(TEXT("World subsystem"),S))return false;
+    auto* P=Barrage70World::Make(4);
+    P->Projectile->CollisionMode=EBarrageCollisionMode::Destroy;
+    P->Projectile->CollisionRadius=5.f;
+    P->Projectile->CollisionChannel=ECC_Visibility;
+    if(!TestTrue(TEXT("World playback starts without target"),S->StartPatternTracked(P,FTransform::Identity,false,FVector::ZeroVector).IsSet()))return false;
+    int32 Hits=0;
+    for(int32 I=0;I<270;++I) {S->Tick(1.f/60.f);Hits+=S->GetFrameStats().CollisionHits;}
+    TestEqual(TEXT("No target means no collision"),Hits,0);
+    TestEqual(TEXT("No phantom children"),S->GetProjectileCount(),1);
+    return true;
+}
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBarrage70DenseWorld,
+    "Barrage.World.IntegrationQA.DenseRelayThreeTimedWaves",BarrageWorldTests::Flags)
+bool FBarrage70DenseWorld::RunTest(const FString&)
+{
+    BarrageWorldTests::FWorldFixture Fixture;
+    auto* S=Fixture.GetBarrage();
+    if(!TestNotNull(TEXT("World subsystem"),S))return false;
+    auto* P=Barrage70World::Make(5);
+    if(!TestTrue(TEXT("Dense scheduled pattern starts"),S->StartPatternTracked(P,FTransform::Identity,false,FVector::ZeroVector).IsSet()))return false;
+    TestEqual(TEXT("Initial wave only"),S->GetProjectileCount(),128);
+    for(int32 I=0;I<35;++I)S->Tick(1.f/60.f);
+    TestEqual(TEXT("Second wave reached"),S->GetProjectileCount(),384);
+    for(int32 I=0;I<35;++I)S->Tick(1.f/60.f);
+    TestEqual(TEXT("Third wave reached"),S->GetProjectileCount(),896);
+    int32 Peak=0;
+    double TotalCpu=0.0,SimulationCpu=0.0,RenderingCpu=0.0;
+    for(int32 I=0;I<100;++I)
+    {
+        S->Tick(1.f/60.f);
+        const auto Stats=S->GetFrameStats();
+        Peak=FMath::Max(Peak,Stats.ActiveProjectiles);
+        TotalCpu+=Stats.FrameMilliseconds;
+        SimulationCpu+=Stats.SimulationMilliseconds;
+        RenderingCpu+=Stats.RenderingMilliseconds;
+    }
+    AddInfo(FString::Printf(TEXT("QA70 896-projectile 100-frame World sampling: total=%.3fms simulation=%.3fms render_cpu=%.3fms peak=%d (no GPU measurement; no fixed FPS gate)"),TotalCpu,SimulationCpu,RenderingCpu,Peak));
+    TestEqual(TEXT("No unexpected destruction or double-emission"),S->GetProjectileCount(),896);
+    TestTrue(TEXT("World held 896 active projectiles"),Peak>=896);
+    return true;
+}
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBarrage70FanoutWorld,
+    "Barrage.World.IntegrationQA.DenseAgeFanoutNoDuplicateTriggers",BarrageWorldTests::Flags)
+bool FBarrage70FanoutWorld::RunTest(const FString&)
+{
+    BarrageWorldTests::FWorldFixture Fixture;
+    auto* S=Fixture.GetBarrage();
+    if(!TestNotNull(TEXT("World subsystem"),S))return false;
+    auto* P=Barrage70World::Make(6);
+    if(!TestTrue(TEXT("Age fanout world playback starts"),S->StartPatternTracked(P,FTransform::Identity,false,FVector::ZeroVector).IsSet()))return false;
+    TestEqual(TEXT("64 source shots initially"),S->GetProjectileCount(),64);
+    for(int32 I=0;I<40;++I)S->Tick(1.f/60.f);
+    TestEqual(TEXT("64 plus 512 children"),S->GetProjectileCount(),576);
+    for(int32 I=0;I<60;++I)S->Tick(1.f/60.f);
+    TestEqual(TEXT("No duplicate age events during continued playback"),S->GetProjectileCount(),576);
+    return true;
+}
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBarrage70ConcurrentWorld,
+    "Barrage.World.IntegrationQA.ThreeIndependentConcurrentPatternHandles",BarrageWorldTests::Flags)
+bool FBarrage70ConcurrentWorld::RunTest(const FString&)
+{
+    BarrageWorldTests::FWorldFixture Fixture;
+    auto* S=Fixture.GetBarrage();
+    if(!TestNotNull(TEXT("World subsystem"),S))return false;
+    auto* P=Barrage70World::Make(7);
+    const auto A=S->StartPatternTracked(P,FTransform(FVector(-1500,0,0)),false,FVector::ZeroVector);
+    const auto B=S->StartPatternTracked(P,FTransform::Identity,false,FVector::ZeroVector);
+    const auto C=S->StartPatternTracked(P,FTransform(FVector(1500,0,0)),false,FVector::ZeroVector);
+    if(!TestTrue(TEXT("Three independent pattern handles"),A.IsSet()&&B.IsSet()&&C.IsSet()))return false;
+    TestEqual(TEXT("Three first waves"),S->GetProjectileCount(),384);
+    for(int32 I=0;I<60;++I)S->Tick(1.f/60.f);
+    TestEqual(TEXT("All three patterns reached 384 each"),S->GetProjectileCount(),1152);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBarrage70DenseExpiryCleanup,
+    "Barrage.World.IntegrationQA.DenseFanoutExpiresWithoutStrandedWatchers",BarrageWorldTests::Flags)
+bool FBarrage70DenseExpiryCleanup::RunTest(const FString&)
+{
+    BarrageWorldTests::FWorldFixture Fixture;
+    auto* S=Fixture.GetBarrage();
+    if(!TestNotNull(TEXT("World subsystem"),S))return false;
+    auto* P=Barrage70World::Make(6);
+    if(!TestTrue(TEXT("Dense fanout playback starts"),S->StartPatternTracked(P,FTransform::Identity,false,FVector::ZeroVector).IsSet()))return false;
+    int32 Peak=0;
+    for(int32 I=0;I<510;++I)
+    {
+        S->Tick(1.f/60.f);
+        Peak=FMath::Max(Peak,S->GetFrameStats().ActiveProjectiles);
+    }
+    TestTrue(TEXT("Fanout achieved expected peak"),Peak>=576);
+    TestEqual(TEXT("All projectiles expired after last child lifetime"),S->GetProjectileCount(),0);
+    const auto Stats=S->GetFrameStats();
+    TestEqual(TEXT("No stranded event watchers"),Stats.ObservedProjectiles,0);
+    TestEqual(TEXT("No pending children after all lifetimes"),Stats.PendingEventShots,0);
+    return true;
+}
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBarrage70FourDenseInvocations,
+    "Barrage.Performance.WorldConcurrentDenseRelayFourInvocations",BarrageWorldTests::Flags)
+bool FBarrage70FourDenseInvocations::RunTest(const FString&)
+{
+    // Performance diagnostics are reported, not asserted against machine-specific FPS.
+    BarrageWorldTests::FWorldFixture Fixture;
+    auto* S=Fixture.GetBarrage();
+    if(!TestNotNull(TEXT("World subsystem"),S))return false;
+    auto* P=Barrage70World::Make(5);
+    for(int32 I=0;I<4;++I)
+    {
+        const auto Handle=S->StartPatternTracked(P,FTransform(FVector(I*2000.f,0,0)),false,FVector::ZeroVector);
+        if(!TestTrue(TEXT("Independent high density playback starts"),Handle.IsSet()))return false;
+    }
+    TestEqual(TEXT("4 x 128 initial wave projectiles"),S->GetProjectileCount(),512);
+    int32 Peak=0,PeakBatches=0;
+    double Total=0.0,Sim=0.0,Events=0.0,Playback=0.0,Render=0.0;
+    for(int32 I=0;I<180;++I)
+    {
+        S->Tick(1.f/60.f);
+        const auto St=S->GetFrameStats();
+        Peak=FMath::Max(Peak,St.ActiveProjectiles);
+        PeakBatches=FMath::Max(PeakBatches,St.RenderBatches);
+        Total+=St.FrameMilliseconds;
+        Sim+=St.SimulationMilliseconds;
+        Events+=St.EventProcessingMilliseconds;
+        Playback+=St.PlaybackMilliseconds;
+        Render+=St.RenderingMilliseconds;
+    }
+    AddInfo(FString::Printf(TEXT("QA70 4x896=3584 concurrent projectiles / 180 frames: CPU=%.3fms simulation=%.3fms events=%.3fms playback=%.3fms render_cpu=%.3fms peak=%d render_batches=%d; timings are non-GPU and non-gating"),Total,Sim,Events,Playback,Render,Peak,PeakBatches));
+    TestEqual(TEXT("No duplicates or missing projectiles across 4 invocations"),S->GetProjectileCount(),3584);
+    TestTrue(TEXT("All 3584 projectiles reached simultaneous peak"),Peak>=3584);
+    return true;
+}
 #endif

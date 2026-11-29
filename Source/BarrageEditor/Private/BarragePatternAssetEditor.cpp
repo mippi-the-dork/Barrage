@@ -8,6 +8,7 @@
 #include "BarrageAuthoringInteraction.h"
 #include "BarragePreviewReport.h"
 #include "BarragePreviewReportSettings.h"
+#include "BarrageIntegrationQAPresets.h"
 #include "Widgets/SOverlay.h"
 #include "Misc/MessageDialog.h"
 #include "HAL/PlatformProcess.h"
@@ -520,7 +521,7 @@ void FBarragePatternAssetEditor::AddLayerWithPreset(EBarragePatternPreset Preset
 void FBarragePatternAssetEditor::AddTestingPreset(int32 Index)
 {
     UBarragePattern* P = Pattern.Get();
-    if (!P || Index < 0 || Index >= 6) return;
+    if (!P || Index < 0 || Index >= 16) return;
     FScopedTransaction Transaction(LOCTEXT("AddTestingLayerTransaction", "Add Barrage Testing Layer"));
     P->Modify();
     const int32 At = FBarrageAuthoringInteraction::InsertBlankLayerAfter(P, SelectedLayer);
@@ -529,12 +530,18 @@ void FBarragePatternAssetEditor::AddTestingPreset(int32 Index)
     static const TCHAR* Names[] = {
         TEXT("QA - Stationary Aim and Launch"), TEXT("QA - Orbit Distance"),
         TEXT("QA - 3D Orbit Distance"), TEXT("QA - Group Orbit Distance"),
-        TEXT("QA - Group Orbit Reentry"), TEXT("QA - Next Emission")
+        TEXT("QA - Group Orbit Reentry"), TEXT("QA - Next Emission"),
+        TEXT("QA - Three Phase Speed Policies"), TEXT("QA - Orbit Distance Custom Speed"),
+        TEXT("QA - Group Orbit Tracked Release"), TEXT("QA - Next Emission Custom Speed"),
+        TEXT("QA - Rapid Age Cascade"), TEXT("QA - Staggered Next Emission"),
+        TEXT("QA - Group Orbit Return"), TEXT("QA - Distance Then Age"),
+        TEXT("QA - Tracker Phase Change"), TEXT("QA - Five Phase Policy Relay")
     };
     L.Name = Names[Index];
-    L.Settings.Count = Index == 0 || Index == 5 ? 1 : 8;
-    L.Settings.Formation = Index == 0 || Index == 5 ? EBarrageFormation::Point : EBarrageFormation::Ring;
-    L.Settings.Radius = Index == 0 || Index == 5 ? 0.f : 100.f;
+    const bool bPoint = Index == 0 || Index == 5 || Index == 6 || Index == 9 || Index == 10 || Index == 11 || Index == 13 || Index == 15;
+    L.Settings.Count = bPoint ? 1 : 8;
+    L.Settings.Formation = bPoint ? EBarrageFormation::Point : EBarrageFormation::Ring;
+    L.Settings.Radius = bPoint ? 0.f : 100.f;
     L.FormationBlocks[0].Geometry = L.Settings;
     auto Move = [](EBarrageMovementMode Mode) {
         FBarrageMotionBlock B; B.BlockId = FGuid::NewGuid();
@@ -585,7 +592,7 @@ void FBarragePatternAssetEditor::AddTestingPreset(int32 Index)
         L.MotionBlocks.Add(SecondGroupExit);
         L.MotionBlocks.Add(Move(EBarrageMovementMode::Profile));
     }
-    else
+    else if (Index == 5)
     {
         L.MotionBlocks.Add(Move(EBarrageMovementMode::Stationary));
         L.MotionBlocks.Add(Transition(EBarrageMotionTransitionCondition::NextEmission, 0.f));
@@ -594,6 +601,150 @@ void FBarragePatternAssetEditor::AddTestingPreset(int32 Index)
         Repeat.BlockId = FGuid::NewGuid(); Repeat.Kind = EBarrageEmissionBlockKind::Repeat;
         Repeat.RepeatCount = 3; Repeat.IntervalSeconds = .25f;
         L.EmissionBlocks.Add(Repeat);
+    }
+    else if (Index == 6)
+    {
+        // Three different speed policies across successive phase boundaries.
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Profile));
+        FBarrageMotionBlock First = Transition(EBarrageMotionTransitionCondition::Age, .5f);
+        First.ExitSpeedPolicy = EBarrageTransitionSpeedPolicy::CustomSpeed;
+        First.ExitCustomSpeedCmPerSecond = 175.f;
+        L.MotionBlocks.Add(First);
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Curved));
+        FBarrageMotionBlock Second = Transition(EBarrageMotionTransitionCondition::Age, 1.5f);
+        Second.ExitSpeedPolicy = EBarrageTransitionSpeedPolicy::ProfileSpeed;
+        L.MotionBlocks.Add(Second);
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Profile));
+        FBarrageMotionBlock Third = Transition(EBarrageMotionTransitionCondition::Age, 2.5f);
+        Third.ExitSpeedPolicy = EBarrageTransitionSpeedPolicy::PreserveVelocity;
+        L.MotionBlocks.Add(Third);
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Curved));
+    }
+    else if (Index == 7)
+    {
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Orbit));
+        FBarrageMotionBlock Exit = Transition(EBarrageMotionTransitionCondition::Distance, 100.f * PI * .5f);
+        Exit.ExitSpeedPolicy = EBarrageTransitionSpeedPolicy::CustomSpeed;
+        Exit.ExitCustomSpeedCmPerSecond = 250.f;
+        L.MotionBlocks.Add(Exit);
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Profile));
+    }
+    else if (Index == 8)
+    {
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::GroupOrbit));
+        FBarrageMotionBlock Tracker;
+        Tracker.BlockId = FGuid::NewGuid(); Tracker.Kind = EBarrageMotionBlockKind::Tracker;
+        Tracker.TrackerTurnRateDegrees = 90.f;
+        L.MotionBlocks.Add(Tracker);
+        FBarrageMotionBlock Exit = Transition(EBarrageMotionTransitionCondition::Age, 1.25f);
+        Exit.ExitSpeedPolicy = EBarrageTransitionSpeedPolicy::CustomSpeed;
+        Exit.ExitCustomSpeedCmPerSecond = 225.f;
+        L.MotionBlocks.Add(Exit);
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Profile));
+    }
+    else if (Index == 9)
+    {
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Stationary));
+        FBarrageMotionBlock Exit = Transition(EBarrageMotionTransitionCondition::NextEmission, 0.f);
+        Exit.ExitSpeedPolicy = EBarrageTransitionSpeedPolicy::CustomSpeed;
+        Exit.ExitCustomSpeedCmPerSecond = 200.f;
+        L.MotionBlocks.Add(Exit);
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Profile));
+        FBarrageEmissionBlock Repeat;
+        Repeat.BlockId = FGuid::NewGuid(); Repeat.Kind = EBarrageEmissionBlockKind::Repeat;
+        Repeat.RepeatCount = 3; Repeat.IntervalSeconds = .25f;
+        L.EmissionBlocks.Add(Repeat);
+    }
+    else if (Index == 10)
+    {
+        // Three phase handoffs within the first tenth of a second.
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Profile));
+        for (const float Age : { .02f, .04f, .06f })
+        {
+            FBarrageMotionBlock Exit = Transition(EBarrageMotionTransitionCondition::Age, Age);
+            Exit.ExitSpeedPolicy = EBarrageTransitionSpeedPolicy::CustomSpeed;
+            Exit.ExitCustomSpeedCmPerSecond = Age < .04f ? 125.f : Age < .06f ? 200.f : 75.f;
+            L.MotionBlocks.Add(Exit);
+            L.MotionBlocks.Add(Move(Age < .06f ? EBarrageMovementMode::Curved : EBarrageMovementMode::Profile));
+        }
+    }
+    else if (Index == 11)
+    {
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Stationary));
+        FBarrageMotionBlock Exit = Transition(EBarrageMotionTransitionCondition::NextEmission, 0.f);
+        Exit.ExitSpeedPolicy = EBarrageTransitionSpeedPolicy::CustomSpeed;
+        Exit.ExitCustomSpeedCmPerSecond = 180.f;
+        L.MotionBlocks.Add(Exit);
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Curved));
+        FBarrageEmissionBlock Repeat;
+        Repeat.BlockId = FGuid::NewGuid(); Repeat.Kind = EBarrageEmissionBlockKind::Repeat;
+        Repeat.RepeatCount = 6; Repeat.IntervalSeconds = .1f;
+        L.EmissionBlocks.Add(Repeat);
+    }
+    else if (Index == 12)
+    {
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Profile));
+        L.MotionBlocks.Add(Transition(EBarrageMotionTransitionCondition::Age, .4f));
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::GroupOrbit));
+        FBarrageMotionBlock FirstExit = Transition(EBarrageMotionTransitionCondition::Age, 1.2f);
+        FirstExit.ExitSpeedPolicy = EBarrageTransitionSpeedPolicy::CustomSpeed;
+        FirstExit.ExitCustomSpeedCmPerSecond = 220.f;
+        L.MotionBlocks.Add(FirstExit);
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Curved));
+        L.MotionBlocks.Add(Transition(EBarrageMotionTransitionCondition::Age, 1.8f));
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::GroupOrbit));
+        FBarrageMotionBlock LastExit = Transition(EBarrageMotionTransitionCondition::Age, 2.6f);
+        LastExit.ExitSpeedPolicy = EBarrageTransitionSpeedPolicy::ProfileSpeed;
+        L.MotionBlocks.Add(LastExit);
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Profile));
+    }
+    else if (Index == 13)
+    {
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Profile));
+        FBarrageMotionBlock Exit = Transition(EBarrageMotionTransitionCondition::Distance, 50.f);
+        Exit.ExitSpeedPolicy = EBarrageTransitionSpeedPolicy::CustomSpeed;
+        Exit.ExitCustomSpeedCmPerSecond = 250.f;
+        L.MotionBlocks.Add(Exit);
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Curved));
+        Exit = Transition(EBarrageMotionTransitionCondition::Age, 1.25f);
+        Exit.ExitSpeedPolicy = EBarrageTransitionSpeedPolicy::ProfileSpeed;
+        L.MotionBlocks.Add(Exit);
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Profile));
+    }
+    else if (Index == 14)
+    {
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::GroupOrbit));
+        FBarrageMotionBlock Tracker;
+        Tracker.BlockId = FGuid::NewGuid(); Tracker.Kind = EBarrageMotionBlockKind::Tracker;
+        Tracker.TrackerTurnRateDegrees = 45.f;
+        L.MotionBlocks.Add(Tracker);
+        FBarrageMotionBlock Exit = Transition(EBarrageMotionTransitionCondition::Age, 1.f);
+        Exit.ExitSpeedPolicy = EBarrageTransitionSpeedPolicy::CustomSpeed;
+        Exit.ExitCustomSpeedCmPerSecond = 210.f;
+        L.MotionBlocks.Add(Exit);
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Curved));
+        Tracker.BlockId = FGuid::NewGuid(); Tracker.TrackerTurnRateDegrees = 180.f;
+        L.MotionBlocks.Add(Tracker);
+        Exit = Transition(EBarrageMotionTransitionCondition::Age, 2.f);
+        Exit.ExitSpeedPolicy = EBarrageTransitionSpeedPolicy::ProfileSpeed;
+        L.MotionBlocks.Add(Exit);
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Profile));
+    }
+    else if (Index == 15)
+    {
+        L.MotionBlocks.Add(Move(EBarrageMovementMode::Profile));
+        const float Ages[] = { .5f, 1.f, 1.5f, 2.f };
+        const EBarrageMovementMode Modes[] = { EBarrageMovementMode::Curved, EBarrageMovementMode::Profile,
+            EBarrageMovementMode::Stationary, EBarrageMovementMode::Profile };
+        for (int32 I = 0; I < 4; ++I)
+        {
+            FBarrageMotionBlock Exit = Transition(EBarrageMotionTransitionCondition::Age, Ages[I]);
+            Exit.ExitSpeedPolicy = I == 0 || I == 3 ? EBarrageTransitionSpeedPolicy::CustomSpeed :
+                I == 1 ? EBarrageTransitionSpeedPolicy::ProfileSpeed : EBarrageTransitionSpeedPolicy::PreserveVelocity;
+            Exit.ExitCustomSpeedCmPerSecond = I == 0 ? 180.f : 260.f;
+            L.MotionBlocks.Add(Exit);
+            L.MotionBlocks.Add(Move(Modes[I]));
+        }
     }
     if (Index == 2)
     {
@@ -610,6 +761,26 @@ void FBarragePatternAssetEditor::AddTestingPreset(int32 Index)
         L.EmissionBlocks.Add(Stagger);
     }
     ShiftVisibilityForInsert(At);
+    SelectedLayer = At;
+    P->MarkPackageDirty(); P->PostEditChange();
+    if (Details.IsValid()) Details->ForceRefresh();
+    RebuildPreview(); RefreshLayerStrip();
+}
+
+void FBarragePatternAssetEditor::AddIntegrationPreset(int32 Index)
+{
+    UBarragePattern* P = Pattern.Get();
+    if (!P) return;
+    TArray<FBarragePatternLayer> Added = BarrageIntegrationQA::Create(Index);
+    if (Added.IsEmpty()) return;
+    FScopedTransaction Transaction(LOCTEXT("AddIntegrationQA", "Add Barrage Integration QA Scenario"));
+    P->Modify();
+    const int32 At = P->Layers.IsValidIndex(SelectedLayer) ? SelectedLayer + 1 : P->Layers.Num();
+    for (int32 I = 0; I < Added.Num(); ++I)
+    {
+        P->Layers.Insert(MoveTemp(Added[I]), At + I);
+        ShiftVisibilityForInsert(At + I);
+    }
     SelectedLayer = At;
     P->MarkPackageDirty(); P->PostEditChange();
     if (Details.IsValid()) Details->ForceRefresh();
@@ -771,7 +942,12 @@ TSharedRef<SWidget> FBarragePatternAssetEditor::MakeAddLayerMenu()
             static const TCHAR* Names[] = {
                 TEXT("Stationary Aim and Launch"), TEXT("Orbit Distance"),
                 TEXT("3D Orbit Distance"), TEXT("Group Orbit Distance"),
-                TEXT("Group Orbit Reentry"), TEXT("Next Emission")
+                TEXT("Group Orbit Reentry"), TEXT("Next Emission"),
+                TEXT("Three Phase Speed Policies"), TEXT("Orbit Distance Custom Speed"),
+                TEXT("Group Orbit Tracked Release"), TEXT("Next Emission Custom Speed"),
+                TEXT("Rapid Age Cascade"), TEXT("Staggered Next Emission"),
+                TEXT("Group Orbit Return"), TEXT("Distance Then Age"),
+                TEXT("Tracker Phase Change"), TEXT("Five Phase Policy Relay")
             };
             for (int32 I = 0; I < UE_ARRAY_COUNT(Names); ++I)
             {
@@ -779,6 +955,16 @@ TSharedRef<SWidget> FBarragePatternAssetEditor::MakeAddLayerMenu()
                     LOCTEXT("TestingPresetEditTip", "Inserts a regular editable layer with test values. Adjust Profile speed and target as needed."),
                     FSlateIcon(), FUIAction(FExecuteAction::CreateSP(this, &FBarragePatternAssetEditor::AddTestingPreset, I)));
             }
+        }));
+    Menu.AddSubMenu(
+        LOCTEXT("IntegrationQA", "Integration QA (Multi-Layer)"),
+        LOCTEXT("IntegrationQATip", "Insert a linked gameplay test scenario. Scenarios include dense patterns and World-only collision tests."),
+        FNewMenuDelegate::CreateLambda([this](FMenuBuilder& Submenu)
+        {
+            for (int32 I = 0; I < BarrageIntegrationQA::NumPresets; ++I)
+                Submenu.AddMenuEntry(FText::FromString(BarrageIntegrationQA::Name(I)),
+                    LOCTEXT("IntegrationQAItemTip", "Adds editable, correctly linked QA layers after the selected layer. World-only event validation requires a real World test."),
+                    FSlateIcon(), FUIAction(FExecuteAction::CreateSP(this, &FBarragePatternAssetEditor::AddIntegrationPreset, I)));
         }));
     Menu.AddSubMenu(
         LOCTEXT("ProjectPresets", "Project Presets"),

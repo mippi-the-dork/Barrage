@@ -77,6 +77,7 @@ private:
     void AddBlankLayer();
     void AddLayerWithPreset(EBarragePatternPreset Preset);
     void AddTestingPreset(int32 Index);
+    void AddIntegrationPreset(int32 Index);
     void ImportPreset(FAssetData Asset);
     FReply SaveAsPreset();
     TSharedRef<SWidget> MakeAddLayerMenu();

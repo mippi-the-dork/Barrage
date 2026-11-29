@@ -305,6 +305,33 @@ FBarragePreviewReportResult FBarragePreviewReport::Write(const UBarragePattern* 
         Summary += FString::Printf(TEXT("Layer %d [%s]: %d emitted, activation=%d, formation=%d blocks, emission=%d blocks, motion=%d blocks\n"),
             L,*Layer.Name,Count,int32(Layer.Activation),Layer.FormationBlocks.Num(),Layer.EmissionBlocks.Num(),Layer.MotionBlocks.Num());
     }
+    // Per-layer evidence is useful for linked gameplay scenarios. It is based on
+    // actual compiled preview points, not inferred from the layer configuration.
+    Summary += TEXT("--- Per-Layer Event Evidence ---\n");
+    for (int32 L=0;L<Pattern->Layers.Num();++L)
+    {
+        int32 Count=0,Transitions=0;
+        double First=TNumericLimits<double>::Max(),Last=-1.0;
+        for(int32 I=0;I<Points.Num();++I) if(Points[I].LayerIndex==L)
+        {
+            ++Count;
+            First=FMath::Min(First,Points[I].FireTime);
+            Last=FMath::Max(Last,Points[I].FireTime);
+            Transitions+=MotionEvents[I].Num();
+        }
+        const FBarragePatternLayer& Layer=Pattern->Layers[L];
+        bool bWorldOnly=false;
+        for(const auto& Block:Layer.ActivationBlocks)
+            if(Block.bEnabled && Block.Kind==EBarrageActivationBlockKind::Trigger &&
+                (Block.Trigger==EBarrageLayerActivation::OnProjectileImpact ||
+                 Block.Trigger==EBarrageLayerActivation::OnProjectileDeath)) bWorldOnly=true;
+        // A Preview Report is not authoritative for World-only events. Explicitly
+        // report the verification state rather than interpreting zero as a pass.
+        const TCHAR* Verification = bWorldOnly ? TEXT("WORLD_REQUIRED") : TEXT("PREVIEW_OBSERVED");
+        Summary += FString::Printf(TEXT("LayerEvidence[%d] count=%d first_emission=%.6f last_emission=%.6f transitions=%d world_event_dependent=%s verification=%s\n"),
+            L,Count,Count?First:-1.0,Last,Transitions,bWorldOnly?TEXT("true"):TEXT("false"),Verification);
+    }
+    Summary += TEXT("VerificationPolicy = PREVIEW_ONLY; WORLD_REQUIRED is not a pass or failure and requires an actual World collision/event test.\n");
     Summary += FString::Printf(TEXT("ExactPreviewMotionTransitions = %lld\n"),KnownTransitions);
     Summary += TEXT("Note: velocity is derived from preview position deltas; path distance is sampled chord-length approximation.\n");
     Summary += TEXT("Note: all motion transition rows include 1ms one-sided speed estimates before/after the boundary and the authored Exit Speed Policy. Values of -1 mean unavailable. These are NOT authoritative runtime velocity snapshots.\n");

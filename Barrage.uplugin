@@ -1,7 +1,7 @@
 {
   "FileVersion": 3,
-  "Version": 630,
-  "VersionName": "0.4.0-dev63",
+  "Version": 700,
+  "VersionName": "0.4.0-dev70",
   "FriendlyName": "Barrage",
   "Description": "Block-first high-density projectile pattern authoring and CPU simulation.",
   "Category": "Gameplay",
