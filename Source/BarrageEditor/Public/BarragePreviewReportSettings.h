@@ -27,4 +27,14 @@ public:
 
     UPROPERTY(Config, EditAnywhere, Category="Preview Reporting", meta=(ClampMin="100", ClampMax="5000000"))
     int32 MaxReportRows = 500000;
+
+    /** Maximum number of projectile markers and direction rays drawn by the Pattern Editor preview.
+        Does not cap simulated projectiles, preview model data or report exports. */
+    UPROPERTY(Config, EditAnywhere, Category="Preview Visualization", meta=(DisplayName="Maximum Drawn Projectiles", ClampMin="1", ClampMax="100000", UIMin="256", UIMax="16384"))
+    int32 MaxPreviewDrawnProjectiles = 6144;
+
+    /** Maximum number of recent trajectory trails drawn in Travel mode.
+        Effective count is also limited by Maximum Drawn Projectiles. */
+    UPROPERTY(Config, EditAnywhere, Category="Preview Visualization", meta=(DisplayName="Maximum Trajectory Trails", ClampMin="0", ClampMax="100000", UIMin="0", UIMax="8192"))
+    int32 MaxPreviewTrajectoryTrails = 1280;
 };

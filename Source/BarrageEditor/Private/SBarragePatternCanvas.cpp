@@ -1,5 +1,6 @@
 #include "SBarragePatternCanvas.h"
 #include "BarragePreviewVisuals.h"
+#include "BarragePreviewReportSettings.h"
 #include "Rendering/DrawElementTypes.h"
 #include "InputCoreTypes.h"
 #include "Input/Reply.h"
@@ -137,9 +138,11 @@ int32 SBarragePatternCanvas::OnPaint(const FPaintArgs&, const FGeometry& Geo,
     const FVector2D Size = Geo.GetLocalSize();
     if (Size.X < 8.0 || Size.Y < 8.0 || !Model.IsValid() || !Model->IsValid()) return LayerId;
     const TArray<FBarragePreviewPoint>& Points = Model->GetPoints();
-    constexpr int32 DrawBudget = FBarragePreviewVisuals::MaxDrawnShots;
-    constexpr int32 TrailBudget = 320;
-    const int32 VisibleCount = FMath::Min(Points.Num(), DrawBudget);
+    const UBarragePreviewReportSettings* Settings = GetDefault<UBarragePreviewReportSettings>();
+    const FIntPoint DrawBudgets = FBarragePreviewVisuals::ResolveDrawBudgets(
+        Settings->MaxPreviewDrawnProjectiles, Settings->MaxPreviewTrajectoryTrails);
+    const int32 VisibleCount = FMath::Min(Points.Num(), DrawBudgets.X);
+    const int32 TrailBudget = DrawBudgets.Y;
     const double RayLength = 110.0; // descriptive emission direction, NOT a simulated projectile path
 
     // The same projection code owns drawing, hit-testing and pointer-to-world conversion.
