@@ -9,6 +9,8 @@
 #include "BarragePreviewReport.h"
 #include "BarragePreviewReportSettings.h"
 #include "BarrageIntegrationQAPresets.h"
+#include "BarrageAuthoringAudit.h"
+#include "BarragePreviewStatus.h"
 #include "Widgets/SOverlay.h"
 #include "Misc/MessageDialog.h"
 #include "HAL/PlatformProcess.h"
@@ -258,8 +260,24 @@ TSharedRef<SDockTab> FBarragePatternAssetEditor::SpawnPreviewTab(const FSpawnTab
                             .Text(LOCTEXT("Report", "Report"))
                             .ToolTipText(LOCTEXT("ReportTip", "Export the deterministic Travel Preview projectile timeline, complete authored configuration and a summary into Saved/Barrage/Reports. Configure in Project Settings > Plugins > Barrage."))
                             .OnClicked(this, &FBarragePatternAssetEditor::ExportPreviewReport)]]
+            // Keep the transport strip one line regardless of ultra-wide or narrow layout.
+            // Full diagnostic strings belong in a bounded scrollable popup, never in the viewport status.
             + SVerticalBox::Slot().AutoHeight().Padding(6, 2)
-                [SNew(STextBlock).Text(this, &FBarragePatternAssetEditor::GetStatus)]
+            [
+                SNew(SHorizontalBox)
+                + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center).Padding(2, 0)
+                    [SNew(STextBlock)
+                        .Text(this, &FBarragePatternAssetEditor::GetStatus)
+                        .ToolTipText(this, &FBarragePatternAssetEditor::GetStatusTooltip)
+                        .OverflowPolicy(ETextOverflowPolicy::Ellipsis)]
+                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(4, 0)
+                    [SNew(SComboButton)
+                        .HasDownArrow(true)
+                        .ToolTipText(LOCTEXT("PreviewDiagnosticsTip", "Open all preview limitations and authoring QA findings. The complete text is available here even when the viewport is narrow."))
+                        .OnGetMenuContent(this, &FBarragePatternAssetEditor::MakeStatusDetailsMenu)
+                        .ButtonContent()
+                            [SNew(STextBlock).Text(LOCTEXT("PreviewDiagnostics", "Details"))]]
+            ]
             + SVerticalBox::Slot().AutoHeight().Padding(5, 3)
             [
                 SNew(SHorizontalBox)
@@ -356,6 +374,13 @@ void FBarragePatternAssetEditor::RebuildPreview()
     {
         if (!P->Layers.IsValidIndex(SelectedLayer)) SelectedLayer = P->Layers.IsEmpty() ? INDEX_NONE : 0;
     }
+    CachedAuditFindings.Reset();
+    if (const UBarragePattern* P = Pattern.Get())
+    {
+        const TArray<BarrageAuthoringAudit::FFinding> Findings = BarrageAuthoringAudit::Inspect(P);
+        for (const BarrageAuthoringAudit::FFinding& Finding : Findings)
+            CachedAuditFindings.Add(BarrageAuthoringAudit::Format(Finding));
+    }
     PreviewModel->SetTarget(PreviewTarget);
     PreviewModel->Rebuild(Pattern.Get());
     PreviewTimeSeconds = FMath::Min(PreviewTimeSeconds, GetTimelineDuration());
@@ -372,7 +397,7 @@ void FBarragePatternAssetEditor::OnPropertyChanged(const FPropertyChangedEvent& 
          ChangedProperty == TEXT("Modifier") || ChangedProperty == TEXT("Emission") ||
          ChangedProperty == TEXT("Direction") || ChangedProperty == TEXT("Movement") ||
          ChangedProperty == TEXT("Trigger") || ChangedProperty == TEXT("Kind") ||
-         ChangedProperty == TEXT("ActivationCombination") || ChangedProperty == TEXT("Preset") ||
+         ChangedProperty == TEXT("ActivationCombination") || ChangedProperty == TEXT("CorrelationScope") || ChangedProperty == TEXT("MaxCorrelationWindowSeconds") || ChangedProperty == TEXT("Preset") ||
          ChangedProperty == TEXT("bVolume") || ChangedProperty == TEXT("bNaturalGroups") ||
          ChangedProperty == TEXT("bRotateWaves") || ChangedProperty == TEXT("bMultipleDirections")))
     {
@@ -413,14 +438,34 @@ float FBarragePatternAssetEditor::GetScrubValue() const
 FText FBarragePatternAssetEditor::GetStatus() const
 {
     if (!PreviewModel) return FText::GetEmpty();
-    FString State = PreviewModel->IsValid()
-        ? FString::Printf(TEXT("%d / %d emitted. %s"), PreviewModel->CountThrough(PreviewTimeSeconds),
-            PreviewModel->GetCount(), *PreviewModel->GetMessage())
-        : PreviewModel->GetMessage();
-    if (PreviewTarget.bEnabled)
-        State += FString::Printf(TEXT(" | Target hits (estimated): %d"),
-            PreviewModel->CountTargetHitsThrough(PreviewTimeSeconds));
-    return FText::FromString(State);
+    return FText::FromString(BarragePreviewStatus::Compact(
+        PreviewModel->CountThrough(PreviewTimeSeconds), PreviewModel->GetCount(),
+        CachedAuditFindings.Num(), PreviewTarget.bEnabled,
+        PreviewModel->CountTargetHitsThrough(PreviewTimeSeconds), PreviewModel->IsValid()));
+}
+
+FText FBarragePatternAssetEditor::GetStatusDetails() const
+{
+    if (!PreviewModel) return LOCTEXT("PreviewNotLoaded", "No preview model is loaded.");
+    const UBarragePattern* P = Pattern.Get();
+    return FText::FromString(BarragePreviewStatus::Details(
+        GetStatus().ToString(), PreviewModel->GetMessage(), CachedAuditFindings,
+        BarrageAuthoringAudit::TimingEvidence(P)));
+}
+
+FText FBarragePatternAssetEditor::GetStatusTooltip() const
+{
+    return GetStatusDetails();
+}
+
+TSharedRef<SWidget> FBarragePatternAssetEditor::MakeStatusDetailsMenu()
+{
+    return SNew(SBox).WidthOverride(640.0f).MaxDesiredHeight(440.0f)
+        [SNew(SScrollBox)
+            + SScrollBox::Slot().Padding(14.0f, 10.0f)
+                [SNew(STextBlock)
+                    .Text(this, &FBarragePatternAssetEditor::GetStatusDetails)
+                    .AutoWrapText(true)]];
 }
 
 FText FBarragePatternAssetEditor::GetTimelineLabel() const
@@ -762,6 +807,15 @@ void FBarragePatternAssetEditor::AddTestingPreset(int32 Index)
     }
     ShiftVisibilityForInsert(At);
     SelectedLayer = At;
+    // Collision QA recipes use the +Y stationary target at 400 cm. A moving
+    // target makes the unmodified fixture depend on speed and target phase.
+    // This is an Editor-only preview preference, never serialized into Pattern.
+    if (Index == 4 || Index == 11 || Index == 12 || Index == 14)
+    {
+        PreviewTarget.bEnabled = true;
+        PreviewTarget.bPingPong = false;
+        PreviewTarget.Center = FVector(0.0, 400.0, 0.0);
+    }
     P->MarkPackageDirty(); P->PostEditChange();
     if (Details.IsValid()) Details->ForceRefresh();
     RebuildPreview(); RefreshLayerStrip();
@@ -782,6 +836,15 @@ void FBarragePatternAssetEditor::AddIntegrationPreset(int32 Index)
         ShiftVisibilityForInsert(At + I);
     }
     SelectedLayer = At;
+    // Collision QA recipes use the +Y stationary target at 400 cm. A moving
+    // target makes the unmodified fixture depend on speed and target phase.
+    // This is an Editor-only preview preference, never serialized into Pattern.
+    if (Index == 4 || Index == 11 || Index == 12 || Index == 14 || (Index >= 18 && Index <= 20))
+    {
+        PreviewTarget.bEnabled = true;
+        PreviewTarget.bPingPong = false;
+        PreviewTarget.Center = FVector(0.0, 400.0, 0.0);
+    }
     P->MarkPackageDirty(); P->PostEditChange();
     if (Details.IsValid()) Details->ForceRefresh();
     RebuildPreview(); RefreshLayerStrip();
@@ -963,7 +1026,7 @@ TSharedRef<SWidget> FBarragePatternAssetEditor::MakeAddLayerMenu()
         {
             for (int32 I = 0; I < BarrageIntegrationQA::NumPresets; ++I)
                 Submenu.AddMenuEntry(FText::FromString(BarrageIntegrationQA::Name(I)),
-                    LOCTEXT("IntegrationQAItemTip", "Adds editable, correctly linked QA layers after the selected layer. World-only event validation requires a real World test."),
+                    FText::FromString(BarrageIntegrationQA::Description(I)),
                     FSlateIcon(), FUIAction(FExecuteAction::CreateSP(this, &FBarragePatternAssetEditor::AddIntegrationPreset, I)));
         }));
     Menu.AddSubMenu(

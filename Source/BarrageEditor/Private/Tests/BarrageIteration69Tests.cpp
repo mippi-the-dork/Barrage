@@ -145,7 +145,7 @@ bool FBarrage69Identity::RunTest(const FString&)
         for(int32 Instance=0;Instance<2;++Instance)
         {
             TArray<FBarragePatternLayer> Layers=BarrageIntegrationQA::Create(Index);
-            if(!TestEqual(TEXT("Expected generated layers"),Layers.Num(),Index==6?2:3)) continue;
+            if(!TestEqual(TEXT("Expected generated layers"),Layers.Num(),(Index==6 || Index>=10)?2:3)) continue;
             for(const auto& L:Layers)
             {
                 TestTrue(TEXT("Every layer has a fresh GUID"),L.LayerId.IsValid()&&!AllLayerIds.Contains(L.LayerId));

@@ -264,6 +264,7 @@ bool FBarragePatternCompiler::AppendPattern(const UBarragePattern* Pattern, cons
         // those is deliberately rejected by validation rather than guessed.
         double AllTime=0.0;
         bool bAllHaveSources=true;
+        const int32 FirstEventRuleIndex = Out.EventLayers.Num();
         for (int32 BlockIndex=0;BlockIndex<L.ActivationBlocks.Num();++BlockIndex)
         {
             const FBarrageActivationBlock& B=L.ActivationBlocks[BlockIndex];
@@ -331,6 +332,24 @@ bool FBarragePatternCompiler::AppendPattern(const UBarragePattern* Pattern, cons
             if (L.ActivationCombination==EBarrageActivationCombination::All)
                 AllTime=FMath::Max(AllTime,EventTime);
             else if (KeepScheduled() && !Append(EventTime+DelaySeconds,INDEX_NONE)) return false;
+        }
+        if (L.ActivationCombination == EBarrageActivationCombination::All &&
+            Out.EventLayers.Num() > FirstEventRuleIndex)
+        {
+            // ValidateActivation requires all runtime ALL triggers to share one source.
+            // Bind prerequisite bits to one compiled invocation. The authored
+            // scope selects a stable projectile or one aggregate gate per invocation.
+            uint64 Required = 0;
+            for (int32 RuleIndex = FirstEventRuleIndex; RuleIndex < Out.EventLayers.Num(); ++RuleIndex)
+                Required |= uint64(1) << RuleIndex;
+            for (int32 RuleIndex = FirstEventRuleIndex; RuleIndex < Out.EventLayers.Num(); ++RuleIndex)
+            {
+                Out.EventLayers[RuleIndex].CorrelatedAllMask = Required;
+                Out.EventLayers[RuleIndex].CorrelationScope = L.CorrelationScope;
+                Out.EventLayers[RuleIndex].MaxCorrelationWindowSeconds = L.MaxCorrelationWindowSeconds;
+                Out.EventLayers[RuleIndex].CorrelatedAllOrdinalRule = FirstEventRuleIndex;
+            }
+            bAllHaveSources = false; // runtime arrival, never a scheduled zero-time shot
         }
         if (L.ActivationCombination==EBarrageActivationCombination::All && bAllHaveSources &&
             KeepScheduled() && !Append(AllTime+DelaySeconds,INDEX_NONE)) return false;

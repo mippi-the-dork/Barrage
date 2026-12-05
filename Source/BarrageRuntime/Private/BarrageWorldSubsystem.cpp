@@ -392,16 +392,54 @@ void UBarrageWorldSubsystem::ObserveSpawn(FBarrageActivePlayback& Playback,
 }
 
 void UBarrageWorldSubsystem::EnqueueEventShots(FBarrageActivePlayback& Playback, int32 RuleIndex,
-    uint64& FiredRules, const FVector& Origin)
+    uint64& FiredRules, TMap<int32, double>& FirstCorrelatedEventTimes, const FVector& Origin)
 {
     if (!Playback.EventLayers.IsValidIndex(RuleIndex) || RuleIndex >= 64 || Origin.ContainsNaN()) return;
     const uint64 Bit = uint64(1) << RuleIndex;
     if ((FiredRules & Bit) != 0) return;
     FiredRules |= Bit; // mark the source event even when Condition rejects it
     const FBarrageEventLayer& Rule = Playback.EventLayers[RuleIndex];
+    // Scope chooses whether runtime ALL state is owned by the stable projectile
+    // or aggregated once per source Layer / Pattern invocation. In either mode
+    // the final arriving prerequisite owns the child emission anchor.
+    if (Rule.CorrelatedAllMask != 0 && Rule.CorrelationScope == EBarrageCorrelationScope::SourceInvocation)
+    {
+        // First occurrence of each prerequisite in this compiled invocation.
+        // Different handles may contribute, but other invocations have their
+        // own rule indices and never share this state. No per-projectile UObjects.
+        FBarrageInvocationGateState& Gate = Playback.InvocationGates.FindOrAdd(Rule.CorrelatedAllOrdinalRule);
+        if (Gate.bCompleted) return;
+        if ((Gate.FiredMask & Bit) != 0) return;
+        Gate.FiredMask |= Bit;
+        if (!Gate.bHasFirstEvent)
+        {
+            Gate.FirstEventTime = Playback.ElapsedSeconds;
+            Gate.bHasFirstEvent = true;
+        }
+        if ((Gate.FiredMask & Rule.CorrelatedAllMask) != Rule.CorrelatedAllMask) return;
+        Gate.bCompleted = true; // exactly once even if completion is filtered/timed out
+        if (Rule.MaxCorrelationWindowSeconds > 0.0f &&
+            Playback.ElapsedSeconds - Gate.FirstEventTime > double(Rule.MaxCorrelationWindowSeconds) + 1.e-6)
+            return;
+    }
+    else if (Rule.CorrelatedAllMask != 0)
+    {
+        if (Rule.MaxCorrelationWindowSeconds > 0.0f)
+        {
+            const int32 GateId = Rule.CorrelatedAllOrdinalRule;
+            const double FirstTime = FirstCorrelatedEventTimes.FindOrAdd(GateId, Playback.ElapsedSeconds);
+            // Never reset a stale gate. Every prerequisite may fire at most
+            // once per stable projectile; a timed-out set cannot restart.
+            if ((FiredRules & Rule.CorrelatedAllMask) != Rule.CorrelatedAllMask) return;
+            if (Playback.ElapsedSeconds - FirstTime > double(Rule.MaxCorrelationWindowSeconds) + 1.e-6) return;
+        }
+        else if ((FiredRules & Rule.CorrelatedAllMask) != Rule.CorrelatedAllMask) return;
+    }
     if (Playback.EventRuleOrdinals.Num() <= RuleIndex)
         Playback.EventRuleOrdinals.SetNumZeroed(Playback.EventLayers.Num());
-    const int32 Ordinal=Playback.EventRuleOrdinals[RuleIndex]++;
+    const int32 CounterIndex = Rule.CorrelatedAllOrdinalRule != INDEX_NONE
+        ? Rule.CorrelatedAllOrdinalRule : RuleIndex;
+    const int32 Ordinal=Playback.EventRuleOrdinals[CounterIndex]++;
     if (Rule.EveryNth>1 && Ordinal%Rule.EveryNth!=0) return;
     // Each impact/distance/expiration occurrence has its own center, even when
     // the same event Layer template is invoked repeatedly.
@@ -467,22 +505,22 @@ void UBarrageWorldSubsystem::ProcessProjectileEvents(const TArray<FBarrageImpact
                 if (Rule.Activation == EBarrageLayerActivation::AfterProjectileDistance)
                 {
                     if (Watched.DistanceTraveledCm >= Rule.DistanceCm && !Position.ContainsNaN())
-                        EnqueueEventShots(Playback, RuleIndex, Watched.FiredRules, Position);
+                        EnqueueEventShots(Playback, RuleIndex, Watched.FiredRules, Watched.FirstCorrelatedEventTimes, Position);
                 }
                 else if (Rule.Activation == EBarrageLayerActivation::OnProjectileImpact)
                 {
                     const FBarrageImpactRecord* const* Impact = ImpactByHandle.Find(Key(Watched.Handle));
-                    if (Impact) EnqueueEventShots(Playback, RuleIndex, Watched.FiredRules, (*Impact)->Location);
+                    if (Impact) EnqueueEventShots(Playback, RuleIndex, Watched.FiredRules, Watched.FirstCorrelatedEventTimes, (*Impact)->Location);
                 }
                 else if (Removal && Rule.Activation == EBarrageLayerActivation::OnProjectileDeath &&
                     (Removal->Reason == EBarrageRemovalReason::Collision || Removal->Reason == EBarrageRemovalReason::Explicit))
                 {
-                    EnqueueEventShots(Playback, RuleIndex, Watched.FiredRules, Removal->Position);
+                    EnqueueEventShots(Playback, RuleIndex, Watched.FiredRules, Watched.FirstCorrelatedEventTimes, Removal->Position);
                 }
                 else if (Removal && Rule.Activation == EBarrageLayerActivation::OnProjectileExpired &&
                     Removal->Reason == EBarrageRemovalReason::Expired)
                 {
-                    EnqueueEventShots(Playback, RuleIndex, Watched.FiredRules, Removal->Position);
+                    EnqueueEventShots(Playback, RuleIndex, Watched.FiredRules, Watched.FirstCorrelatedEventTimes, Removal->Position);
                 }
             }
             // No further events are possible once every dependent rule has fired.

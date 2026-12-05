@@ -8,9 +8,21 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBarrage71PreviewVisualBudgetDefaults,
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 bool FBarrage71PreviewVisualBudgetDefaults::RunTest(const FString&)
 {
-    const UBarragePreviewReportSettings* Defaults = GetDefault<UBarragePreviewReportSettings>();
-    TestEqual(TEXT("Projectile draw cap raised from 1536 to 6144"), Defaults->MaxPreviewDrawnProjectiles, 6144);
-    TestEqual(TEXT("Trail draw cap raised from 320 to 1280"), Defaults->MaxPreviewTrajectoryTrails, 1280);
+    // GetDefault reads Game.ini, so asserting 1280 against user-configured 4096
+    // is incorrect. Validate the public factory budget contract directly, and
+    // ensure actual project overrides are resolved safely and independently.
+    TestEqual(TEXT("Native marker default"),UBarragePreviewReportSettings::DefaultMaxPreviewDrawnProjectiles,6144);
+    TestEqual(TEXT("Native trail default"),UBarragePreviewReportSettings::DefaultMaxPreviewTrajectoryTrails,1280);
+    const FIntPoint Factory = FBarragePreviewVisuals::ResolveDrawBudgets(
+        UBarragePreviewReportSettings::DefaultMaxPreviewDrawnProjectiles,
+        UBarragePreviewReportSettings::DefaultMaxPreviewTrajectoryTrails);
+    TestEqual(TEXT("Factory projectile budget is fourfold"), Factory.X, 6144);
+    TestEqual(TEXT("Factory trail budget is fourfold"), Factory.Y, 1280);
+    const UBarragePreviewReportSettings* Settings = GetDefault<UBarragePreviewReportSettings>();
+    const FIntPoint Project = FBarragePreviewVisuals::ResolveDrawBudgets(
+        Settings->MaxPreviewDrawnProjectiles, Settings->MaxPreviewTrajectoryTrails);
+    TestTrue(TEXT("Project projectile override resolves safely"), Project.X >= 1);
+    TestTrue(TEXT("Project trail override cannot exceed projectile cap"), Project.Y <= Project.X);
     return true;
 }
 

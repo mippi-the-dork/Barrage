@@ -34,6 +34,7 @@ public:
 private:
     TWeakObjectPtr<UBarragePattern> Pattern;
     TSharedPtr<FBarragePatternPreviewModel> PreviewModel;
+    TArray<FString> CachedAuditFindings;
     TSharedPtr<SBarragePatternCanvas> Canvas;
     TSharedPtr<IDetailsView> Details;
     TSharedPtr<SVerticalBox> LayerList;
@@ -66,6 +67,9 @@ private:
     float GetScrubValue() const;
     double GetTimelineDuration() const;
     FText GetStatus() const;
+    FText GetStatusDetails() const;
+    FText GetStatusTooltip() const;
+    TSharedRef<SWidget> MakeStatusDetailsMenu();
     FText GetTimelineLabel() const;
     FReply SetPlane(int32 NewPlane);
     FReply Refresh();

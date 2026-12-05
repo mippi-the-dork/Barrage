@@ -160,7 +160,7 @@ bool FBarrageActInvalid::RunTest(const FString&)
     TestFalse(TEXT("Duplicate Delay Block identity rejected"),Compile(P,Out));
     P->Layers[1].ActivationBlocks={Trigger(EBarrageLayerActivation::OnProjectileImpact,P->Layers[0].LayerId)};
     P->Layers[1].ActivationCombination=EBarrageActivationCombination::All;
-    TestFalse(TEXT("Ambiguous cross-projectile ALL rejected"),Compile(P,Out));
+    TestFalse(TEXT("Single runtime trigger is not a valid correlated ALL"),Compile(P,Out));
     P->Layers[1].ActivationCombination=EBarrageActivationCombination::Any;
     P->Layers[0].ActivationBlocks={Trigger(EBarrageLayerActivation::AfterLayerStarts,P->Layers[1].LayerId)};
     P->Layers[1].ActivationBlocks={Trigger(EBarrageLayerActivation::AfterLayerStarts,P->Layers[0].LayerId)};

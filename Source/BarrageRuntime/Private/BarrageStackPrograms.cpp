@@ -17,6 +17,9 @@ bool FBarrageStackPrograms::ValidateActivation(const FBarragePatternLayer& L, FS
     double TotalDelay = 0.0;
     int64 CombinedInterval = 1;
     TSet<FGuid> IDs;
+    int32 RuntimeAllTriggers = 0;
+    int32 ScheduledAllTriggers = 0;
+    FGuid RuntimeAllSource;
     for (int32 I = 0; I < L.ActivationBlocks.Num(); ++I)
     {
         const FBarrageActivationBlock& B = L.ActivationBlocks[I];
@@ -52,16 +55,38 @@ bool FBarrageStackPrograms::ValidateActivation(const FBarragePatternLayer& L, FS
                 return Fail(Error, TEXT("Activation: a dependent Trigger requires a source Layer."));
             if (B.Trigger != EBarrageLayerActivation::PatternStart && B.SourceLayerId == L.LayerId)
                 return Fail(Error, TEXT("Activation: a Layer cannot trigger itself."));
-            if (L.ActivationCombination == EBarrageActivationCombination::All &&
-                (B.Trigger == EBarrageLayerActivation::AfterProjectileAge ||
-                 B.Trigger == EBarrageLayerActivation::AfterProjectileDistance ||
-                 B.Trigger == EBarrageLayerActivation::OnProjectileImpact ||
-                 B.Trigger == EBarrageLayerActivation::OnProjectileDeath ||
-                 B.Trigger == EBarrageLayerActivation::OnProjectileExpired))
-                return Fail(Error, TEXT("Activation: All currently supports scheduled Pattern Start/Layer Start/Layer End only."));
+            if (L.ActivationCombination == EBarrageActivationCombination::All)
+            {
+                const bool bRuntimeEvent = B.Trigger == EBarrageLayerActivation::AfterProjectileDistance ||
+                    B.Trigger == EBarrageLayerActivation::OnProjectileImpact ||
+                    B.Trigger == EBarrageLayerActivation::OnProjectileDeath ||
+                    B.Trigger == EBarrageLayerActivation::OnProjectileExpired;
+                if (bRuntimeEvent)
+                {
+                    ++RuntimeAllTriggers;
+                    if (RuntimeAllSource.IsValid() && B.SourceLayerId != RuntimeAllSource)
+                        return Fail(Error, TEXT("Activation: runtime ALL requires one shared source Layer so events correlate on one projectile."));
+                    RuntimeAllSource = B.SourceLayerId;
+                }
+                else if (B.Trigger == EBarrageLayerActivation::AfterProjectileAge)
+                    return Fail(Error, TEXT("Activation: scheduled projectile age cannot be combined with runtime events in ALL."));
+                else ++ScheduledAllTriggers;
+            }
         }
         else return Fail(Error, TEXT("Activation: unknown Block kind."));
     }
+    if (L.CorrelationScope == EBarrageCorrelationScope::SourceInvocation &&
+        (L.ActivationCombination != EBarrageActivationCombination::All ||
+         RuntimeAllTriggers < 2 || ScheduledAllTriggers > 0))
+        return Fail(Error, TEXT("Activation: invocation-wide correlation requires two or more runtime ALL triggers from one source Layer."));
+    if (!FMath::IsFinite(L.MaxCorrelationWindowSeconds) || L.MaxCorrelationWindowSeconds < 0.0f ||
+        L.MaxCorrelationWindowSeconds > 86400.0f)
+        return Fail(Error, TEXT("Activation: correlation window must be finite and between 0 and 86400 seconds."));
+    if (L.MaxCorrelationWindowSeconds > 0.0f &&
+        (L.ActivationCombination != EBarrageActivationCombination::All || RuntimeAllTriggers < 2 || ScheduledAllTriggers > 0))
+        return Fail(Error, TEXT("Activation: correlation window requires runtime ALL from one source Layer."));
+    if (RuntimeAllTriggers > 0 && (ScheduledAllTriggers > 0 || RuntimeAllTriggers < 2))
+        return Fail(Error, TEXT("Activation: runtime ALL requires two or more runtime triggers from one source Layer; scheduled/runtime mixing is unsupported."));
     return Triggers >= 1 || Fail(Error, TEXT("Activation: one enabled Trigger Block is required."));
 }
 

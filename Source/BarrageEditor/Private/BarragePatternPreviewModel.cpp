@@ -232,11 +232,27 @@ bool FBarragePatternPreviewModel::Rebuild(const UBarragePattern* Pattern, int32 
             Points[I].Position += Points[Points[I].AnchorIndex].Position;
 
     bool bEstimatedEvents=false;
+    // Ordinals are owned by event rules, not by individual source projectiles.
+    TArray<int32> PreviewEventOrdinals;
+    PreviewEventOrdinals.Init(0, Playback.EventLayers.Num());
     bool bNeedsPIE=false;
+    bool bDisabledCollisionPrerequisite=false;
     bool bDistanceApproximationCapped=false;
     int32 NextPreviewEventGroupIdentity = -2;
     const double EventSampleStep = 1.0/60.0;
     const double MaximumEventTravelSeconds = 20.0;
+    // First observed occurrence per compiled rule. Gate identity (first rule
+    // index) is unique for each Layer and Pattern invocation. Deferred until
+    // all currently known sources are examined so source iteration order does
+    // not confuse chronological first/last prerequisite selection.
+    struct FInvocationPreviewEvent
+    {
+        int32 RuleIndex = INDEX_NONE;
+        double Time = 0.0;
+        FVector Position = FVector::ZeroVector;
+    };
+    TMap<int32, TMap<int32, FInvocationPreviewEvent>> InvocationGateEvents;
+    TSet<int32> CompletedInvocationGates;
     // Source shots can themselves come from an event. Breadth-first expansion
     // processes dependent chains without recursion and obeys a hard shot budget.
     for (int32 SourceIndex=0; SourceIndex<Points.Num(); ++SourceIndex)
@@ -267,15 +283,25 @@ bool FBarragePatternPreviewModel::Rebuild(const UBarragePattern* Pattern, int32 
                 }
             }
         }
-        for (const FBarrageEventLayer& Rule : Playback.EventLayers)
+        struct FPreviewObservedEvent
         {
+            int32 RuleIndex = INDEX_NONE;
+            double Time = 0.0;
+            FVector Position = FVector::ZeroVector;
+        };
+        TArray<FPreviewObservedEvent, TInlineAllocator<8>> ObservedEvents;
+        // Observe all prerequisites before emitting anything. Each source point
+        // corresponds to one projectile in one invocation, matching World ownership.
+        for (int32 RuleIndex = 0; RuleIndex < Playback.EventLayers.Num(); ++RuleIndex)
+        {
+            const FBarrageEventLayer& Rule = Playback.EventLayers[RuleIndex];
             if (Rule.InvocationId != InvocationIds[SourceIndex] || Rule.SourceLayerIndex != Source.LayerIndex) continue;
             if (Rule.Activation == EBarrageLayerActivation::OnProjectileDeath ||
-                (Rule.Activation == EBarrageLayerActivation::OnProjectileImpact && !Target.bEnabled))
-            {
-                bNeedsPIE = true;
-                continue;
-            }
+                Rule.Activation == EBarrageLayerActivation::OnProjectileImpact)
+                bNeedsPIE = true; // proxy is never an authoritative World collision
+            if (Rule.Activation == EBarrageLayerActivation::OnProjectileImpact &&
+                Source.CollisionMode == EBarrageCollisionMode::Disabled)
+                bDisabledCollisionPrerequisite = true;
             double EventTime = 0.0;
             FVector EventPosition = FVector::ZeroVector;
             bool bTriggered = false;
@@ -286,11 +312,30 @@ bool FBarragePatternPreviewModel::Rebuild(const UBarragePattern* Pattern, int32 
                 EventPosition = EvaluatePosition(SourceIndex, EventTime);
                 bTriggered = true;
             }
+            else if (Rule.Activation == EBarrageLayerActivation::OnProjectileDeath)
+            {
+                // A target proxy can estimate a Destroy-on-Hit death. It cannot
+                // represent explicit destruction, Bounce/Pierce, or other actors.
+                if (Source.CollisionMode == EBarrageCollisionMode::Destroy &&
+                    ImpactTimes.IsValidIndex(SourceIndex) && ImpactTimes[SourceIndex] >= 0.0)
+                {
+                    EventTime = ImpactTimes[SourceIndex];
+                    EventPosition = EvaluatePosition(SourceIndex, EventTime);
+                    bTriggered = true;
+                }
+            }
             else if (Rule.Activation == EBarrageLayerActivation::OnProjectileExpired)
             {
-                EventTime = Source.FireTime + double(Source.Lifetime);
-                EventPosition = EvaluatePosition(SourceIndex, EventTime);
-                bTriggered = true;
+                // A Destroy-on-Hit projectile cannot later expire. Avoid
+                // manufacturing incompatible terminal outcomes in the preview.
+                const bool bProxyDestroyed = Source.CollisionMode == EBarrageCollisionMode::Destroy &&
+                    ImpactTimes.IsValidIndex(SourceIndex) && ImpactTimes[SourceIndex] >= 0.0;
+                if (!bProxyDestroyed)
+                {
+                    EventTime = Source.FireTime + double(Source.Lifetime);
+                    EventPosition = EvaluatePosition(SourceIndex, EventTime);
+                    bTriggered = true;
+                }
             }
             else if (Rule.Activation == EBarrageLayerActivation::AfterProjectileDistance)
             {
@@ -303,7 +348,12 @@ bool FBarragePatternPreviewModel::Rebuild(const UBarragePattern* Pattern, int32 
                     bNeedsPIE = true;
                     continue;
                 }
-                const double SampleAge = FMath::Min(double(Source.Lifetime),MaximumEventTravelSeconds);
+                const bool bProxyDestroyedBeforeExpiry = Source.CollisionMode == EBarrageCollisionMode::Destroy &&
+                    ImpactTimes.IsValidIndex(SourceIndex) && ImpactTimes[SourceIndex] >= 0.0;
+                const double UntilImpact = bProxyDestroyedBeforeExpiry
+                    ? FMath::Max(0.0, ImpactTimes[SourceIndex] - Source.FireTime)
+                    : double(Source.Lifetime);
+                const double SampleAge = FMath::Min(FMath::Min(double(Source.Lifetime), UntilImpact),MaximumEventTravelSeconds);
                 bDistanceApproximationCapped |= double(Source.Lifetime) > MaximumEventTravelSeconds;
                 // Dense straight or curved shots with zero acceleration travel at
                 // constant path speed. Solve their distance threshold in O(1)
@@ -356,23 +406,148 @@ bool FBarragePatternPreviewModel::Rebuild(const UBarragePattern* Pattern, int32 
                 }
             }
             if (!bTriggered || EventPosition.ContainsNaN()) continue;
+            FPreviewObservedEvent& Observed = ObservedEvents.AddDefaulted_GetRef();
+            Observed.RuleIndex = RuleIndex;
+            Observed.Time = EventTime;
+            Observed.Position = EventPosition;
+        }
+        // Invocation-wide correlation keeps each rule's earliest observed event
+        // across all source handles (within this compiler invocation only).
+        for (const FPreviewObservedEvent& Event : ObservedEvents)
+        {
+            const FBarrageEventLayer& Rule = Playback.EventLayers[Event.RuleIndex];
+            if (Rule.CorrelatedAllMask == 0 || Rule.CorrelationScope != EBarrageCorrelationScope::SourceInvocation) continue;
+            auto& Gate = InvocationGateEvents.FindOrAdd(Rule.CorrelatedAllOrdinalRule);
+            FInvocationPreviewEvent* Existing = Gate.Find(Event.RuleIndex);
+            if (!Existing || Event.Time < Existing->Time)
+            {
+                FInvocationPreviewEvent Candidate;
+                Candidate.RuleIndex = Event.RuleIndex;
+                Candidate.Time = Event.Time;
+                Candidate.Position = Event.Position;
+                Gate.Add(Event.RuleIndex, Candidate);
+            }
+        }
+        // The existing default ownership remains one stable projectile.
+        // A completed gate emits once, from the final prerequisite's position.
+        uint64 SeenRules = 0;
+        for (const FPreviewObservedEvent& Event : ObservedEvents)
+            SeenRules |= uint64(1) << Event.RuleIndex;
+        TSet<int32> CompletedGates;
+        for (const FPreviewObservedEvent& Event : ObservedEvents)
+        {
+            const FBarrageEventLayer& Rule = Playback.EventLayers[Event.RuleIndex];
+            if (Rule.CorrelatedAllMask != 0 && Rule.CorrelationScope == EBarrageCorrelationScope::SourceInvocation) continue;
+            int32 EmissionRuleIndex = Event.RuleIndex;
+            double EventTime = Event.Time;
+            FVector EventPosition = Event.Position;
+            if (Rule.CorrelatedAllMask != 0)
+            {
+                const int32 GateId = Rule.CorrelatedAllOrdinalRule;
+                if ((SeenRules & Rule.CorrelatedAllMask) != Rule.CorrelatedAllMask ||
+                    CompletedGates.Contains(GateId)) continue;
+                // The first rule timestamp is the beginning of this gate's
+                // window, not the projectile's spawn time.
+                double FirstTime = TNumericLimits<double>::Max();
+                double LastTime = -TNumericLimits<double>::Max();
+                for (const FPreviewObservedEvent& Candidate : ObservedEvents)
+                    if ((Rule.CorrelatedAllMask & (uint64(1) << Candidate.RuleIndex)) != 0)
+                    {
+                        FirstTime = FMath::Min(FirstTime, Candidate.Time);
+                        LastTime = FMath::Max(LastTime, Candidate.Time);
+                    }
+                CompletedGates.Add(GateId);
+                if (Rule.MaxCorrelationWindowSeconds > 0.0f &&
+                    LastTime - FirstTime > double(Rule.MaxCorrelationWindowSeconds) + 1.e-6) continue;
+                // World emits from whichever prerequisite arrives last; tied
+                // timestamps use rule order (the final rule wins).
+                for (const FPreviewObservedEvent& Candidate : ObservedEvents)
+                    if ((Rule.CorrelatedAllMask & (uint64(1) << Candidate.RuleIndex)) != 0 &&
+                        (Candidate.Time > EventTime + 1.0e-9 ||
+                         (FMath::IsNearlyEqual(Candidate.Time, EventTime, 1.0e-9) &&
+                          Candidate.RuleIndex > EmissionRuleIndex)))
+                    {
+                        EmissionRuleIndex = Candidate.RuleIndex;
+                        EventTime = Candidate.Time;
+                        EventPosition = Candidate.Position;
+                    }
+            }
+            const FBarrageEventLayer& EmissionRule = Playback.EventLayers[EmissionRuleIndex];
+            const int32 CounterIndex = EmissionRule.CorrelatedAllOrdinalRule != INDEX_NONE
+                ? EmissionRule.CorrelatedAllOrdinalRule : EmissionRuleIndex;
+            const int32 Ordinal = PreviewEventOrdinals[CounterIndex]++;
+            if (EmissionRule.EveryNth > 1 && Ordinal % EmissionRule.EveryNth != 0) continue;
             bEstimatedEvents = true;
             // Template anchor indices are local to the event's shot array.
             // Use local-to-global remapping, so nested Parent Then Formation
             // shots still resolve after the preview's final chronological sort.
             const int32 EventGroupIdentity = NextPreviewEventGroupIdentity--;
             TArray<int32> TemplateMap;
-            TemplateMap.Reserve(Rule.TemplateShots.Num());
-            for (const FBarrageScheduledShot& Template : Rule.TemplateShots)
+            TemplateMap.Reserve(EmissionRule.TemplateShots.Num());
+            for (const FBarrageScheduledShot& Template : EmissionRule.TemplateShots)
             {
                 if (Points.Num() >= MaxEmissions) { bTruncated = true; break; }
                 const int32 Anchor = TemplateMap.IsValidIndex(Template.AnchorIndex)
                     ? TemplateMap[Template.AnchorIndex] : INDEX_NONE;
                 const int32 Added = AddPoint(Template,
-                    EventTime + double(Rule.StartDelaySeconds) + Template.FireTime,
+                    EventTime + double(EmissionRule.StartDelaySeconds) + Template.FireTime,
                     Anchor == INDEX_NONE ? EventPosition : Points[Anchor].Position, Anchor);
                 if (Template.bGroupOrbit) Points[Added].GroupIdentity = EventGroupIdentity;
                 TemplateMap.Add(Added);
+            }
+        }
+        // At the frontier of this breadth-first expansion, finalize complete
+        // invocation gates and append their children. The for loop then sees
+        // those appended points, including any downstream event dependencies.
+        if (SourceIndex == Points.Num() - 1)
+        {
+            for (auto& GatePair : InvocationGateEvents)
+            {
+                const int32 GateId = GatePair.Key;
+                if (CompletedInvocationGates.Contains(GateId) || !Playback.EventLayers.IsValidIndex(GateId)) continue;
+                const FBarrageEventLayer& GateRule = Playback.EventLayers[GateId];
+                const auto& Events = GatePair.Value;
+                uint64 SeenMask = 0;
+                double FirstTime = TNumericLimits<double>::Max();
+                double LastTime = -TNumericLimits<double>::Max();
+                int32 FinalRuleIndex = INDEX_NONE;
+                FVector FinalPosition = FVector::ZeroVector;
+                for (const auto& CandidatePair : Events)
+                {
+                    const FInvocationPreviewEvent& Candidate = CandidatePair.Value;
+                    SeenMask |= uint64(1) << Candidate.RuleIndex;
+                    FirstTime = FMath::Min(FirstTime, Candidate.Time);
+                    if (Candidate.Time > LastTime + 1.e-9 ||
+                        (FMath::IsNearlyEqual(Candidate.Time, LastTime, 1.e-9) && Candidate.RuleIndex > FinalRuleIndex))
+                    {
+                        LastTime = Candidate.Time;
+                        FinalRuleIndex = Candidate.RuleIndex;
+                        FinalPosition = Candidate.Position;
+                    }
+                }
+                if ((SeenMask & GateRule.CorrelatedAllMask) != GateRule.CorrelatedAllMask ||
+                    FinalRuleIndex == INDEX_NONE) continue;
+                CompletedInvocationGates.Add(GateId);
+                if (GateRule.MaxCorrelationWindowSeconds > 0.0f &&
+                    LastTime - FirstTime > double(GateRule.MaxCorrelationWindowSeconds) + 1.e-6) continue;
+                const FBarrageEventLayer& Rule = Playback.EventLayers[FinalRuleIndex];
+                const int32 Ordinal = PreviewEventOrdinals[GateId]++;
+                if (Rule.EveryNth > 1 && Ordinal % Rule.EveryNth != 0) continue;
+                bEstimatedEvents = true;
+                const int32 EventGroupIdentity = NextPreviewEventGroupIdentity--;
+                TArray<int32> TemplateMap;
+                TemplateMap.Reserve(Rule.TemplateShots.Num());
+                for (const FBarrageScheduledShot& Template : Rule.TemplateShots)
+                {
+                    if (Points.Num() >= MaxEmissions) { bTruncated = true; break; }
+                    const int32 Anchor = TemplateMap.IsValidIndex(Template.AnchorIndex)
+                        ? TemplateMap[Template.AnchorIndex] : INDEX_NONE;
+                    const int32 Added = AddPoint(Template,
+                        LastTime + double(Rule.StartDelaySeconds) + Template.FireTime,
+                        Anchor == INDEX_NONE ? FinalPosition : Points[Anchor].Position, Anchor);
+                    if (Template.bGroupOrbit) Points[Added].GroupIdentity = EventGroupIdentity;
+                    TemplateMap.Add(Added);
+                }
             }
         }
     }
@@ -435,12 +610,13 @@ bool FBarragePatternPreviewModel::Rebuild(const UBarragePattern* Pattern, int32 
     }
     bValid = !Points.IsEmpty();
     bTruncated |= Points.Num() >= MaxEmissions;
-    Message = FString::Printf(TEXT("%d preview shots%s%s%s%s%s%s%s"), Points.Num(),
+    Message = FString::Printf(TEXT("%d preview shots%s%s%s%s%s%s%s%s"), Points.Num(),
         bTruncated ? TEXT(" (preview budget reached)") : TEXT(""),
         bAim ? (Target.bEnabled ? TEXT(" | capsule target (preview)") : TEXT(" | target preview at +X 500 cm")) : TEXT(""),
         bHasUnsupportedGravity ? TEXT(" | external gravity requires PIE") : TEXT(""),
-        bEstimatedEvents ? (Target.bEnabled ? TEXT(" | event timing and capsule impacts estimated") : TEXT(" | distance/expiration estimated without collisions")) : TEXT(""),
+        bEstimatedEvents ? (Target.bEnabled ? TEXT(" | preview event gates / target-proxy collision ESTIMATED") : TEXT(" | distance/expiration event gates estimated")) : TEXT(""),
         bNeedsPIE ? TEXT(" | impact/destruction or provider events require PIE") : TEXT(""),
+        bDisabledCollisionPrerequisite ? TEXT(" | IMPACT SETUP: source collision is disabled") : TEXT(""),
         bDistanceApproximationCapped ? TEXT(" | distance preview capped at 20s per projectile") : TEXT(""),
         Target.bEnabled ? TEXT(" | capsule tests: first 512 collidable shots, 8s; approximate, not World collision") : TEXT(""));
     return bValid;
@@ -469,6 +645,11 @@ int32 FBarragePatternPreviewModel::CountThrough(double TimeSeconds) const
 bool FBarragePatternPreviewModel::IsAliveAt(int32 Index, double GlobalTime) const
 {
     if (!Points.IsValidIndex(Index) || GlobalTime < Points[Index].FireTime || GlobalTime-Points[Index].FireTime>=Points[Index].Lifetime) return false;
+    // A Destroy-on-Hit proxy estimate also removes the preview marker/trail.
+    // The actual hit remains World-only and is never reported as verified.
+    if (Points[Index].CollisionMode == EBarrageCollisionMode::Destroy &&
+        ImpactTimes.IsValidIndex(Index) && ImpactTimes[Index] >= 0.0 &&
+        GlobalTime >= ImpactTimes[Index]) return false;
     // A scheduled age child is conditional on its parent still existing. The analytic
     // preview can at least rule out known lifetime expiry (actual collision is PIE-only).
     int32 Current=Index;

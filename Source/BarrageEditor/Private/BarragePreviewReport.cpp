@@ -1,5 +1,6 @@
 #include "BarragePreviewReport.h"
 #include "BarragePreviewReportSettings.h"
+#include "BarrageAuthoringAudit.h"
 #include "BarragePatternPreviewModel.h"
 #include "BarrageAssets.h"
 #include "HAL/FileManager.h"
@@ -8,6 +9,8 @@
 #include "Interfaces/IPluginManager.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "Containers/StringConv.h"
+#include "Serialization/Archive.h"
 #include "UObject/UnrealType.h"
 
 namespace
@@ -98,14 +101,44 @@ FBarragePreviewReportResult FBarragePreviewReport::Write(const UBarragePattern* 
         Result.Message = TEXT("Emission and known transition events exceed the row budget. Raise Max Report Rows or reduce projectile count.");
         return Result;
     }
-    const int64 Estimated = (TimeSteps + 1) * int64(Points.Num());
-    // Reserve exact event rows first. Downsample the time grid, never truncate individual projectiles.
-    int64 Stride = FMath::Max<int64>(1, FMath::DivideAndRoundUp(Estimated, Limit-ReservedEvents));
-    while ((FMath::DivideAndRoundUp(TimeSteps+1,Stride)*int64(Points.Num())+ReservedEvents)>Limit && Stride<=TimeSteps+1)
-        ++Stride;
+    // Budget against each projectile's actual lifespan rather than assuming every shot
+    // occupies the entire requested report duration. A 1.5s stress profile should not
+    // trigger coarse sampling just because the pattern has many staggered emissions.
+    // Count possible grid rows conservatively, so World-proxy early deaths can only
+    // lower actual rows. The exact-event reservation is independent of this budget.
+    auto MaximumGridRows = [&](int64 CandidateStride) -> int64
+    {
+        int64 Count = 0;
+        for (const FBarragePreviewPoint& P : Points)
+        {
+            const double End = FMath::Min(DurationSeconds, P.FireTime + double(P.Lifetime));
+            const int64 BeginStep = FMath::Max<int64>(0, FMath::CeilToDouble(P.FireTime * Rate - 1.e-7));
+            const int64 EndStep = FMath::Min<int64>(TimeSteps,
+                static_cast<int64>(FMath::FloorToDouble((End - 1.e-7) * Rate)));
+            if (EndStep >= BeginStep)
+            {
+                const int64 BeginMultiple = FMath::DivideAndRoundUp(BeginStep, CandidateStride);
+                const int64 EndMultiple = EndStep / CandidateStride;
+                if (EndMultiple >= BeginMultiple) Count += EndMultiple - BeginMultiple + 1;
+            }
+            // The last partial-time grid point is clamped to DurationSeconds.
+            if (TimeSteps % CandidateStride == 0 && DurationSeconds < double(TimeSteps) / Rate &&
+                P.FireTime <= DurationSeconds && End > DurationSeconds)
+                ++Count;
+        }
+        return Count;
+    };
+    int64 Stride = Settings->bEventRowsOnly ? TimeSteps + 1 : 1;
+    if (!Settings->bEventRowsOnly)
+    {
+        // Most use cases fit at full resolution. Only scan additional strides if
+        // the configured budget actually requires downsampling.
+        while (Stride <= TimeSteps + 1 && MaximumGridRows(Stride) + ReservedEvents > Limit)
+            ++Stride;
+    }
     if (Stride > TimeSteps + 1)
     {
-        Result.Message = TEXT("Report row limit is too small for the active projectile count.");
+        Result.Message = TEXT("Report row limit is too small for projectile samples and exact events.");
         return Result;
     }
     const FString Id = FDateTime::UtcNow().ToString(TEXT("%Y%m%d_%H%M%S")) + TEXT("_") + FGuid::NewGuid().ToString(EGuidFormats::Digits).Left(8);
@@ -118,7 +151,25 @@ FBarragePreviewReportResult FBarragePreviewReport::Write(const UBarragePattern* 
     }
     Result.Folder = Folder;
     FString CsvText = TEXT("report_id,time_s,sample_kind,projectile_id,layer_index,anchor_index,group_id,age_s,alive,phase_index,phase_mode,position_x_cm,position_y_cm,position_z_cm,velocity_x_cm_s,velocity_y_cm_s,velocity_z_cm_s,speed_cm_s,facing_x,facing_y,facing_z,path_distance_cm,orbit_center_x_cm,orbit_center_y_cm,orbit_center_z_cm,orbit_axis_x,orbit_axis_y,orbit_axis_z,orbit_turn_deg_s,group_velocity_x_cm_s,group_velocity_y_cm_s,group_velocity_z_cm_s,profile_speed_cm_s,fire_time_s,lifetime_s,impact_time_s,exit_speed_policy,boundary_speed_before_cm_s,boundary_speed_after_cm_s\n");
-    CsvText.Reserve(FMath::Min<int64>(Limit, 100000) * 500);
+    // Open once and flush UTF-8 chunks to disk. Large dense reports no longer
+    // allocate a multi-million-row FString before any of it can be written.
+    const FString CsvPath = FPaths::Combine(Folder, TEXT("ProjectileTimeline.csv"));
+    TUniquePtr<FArchive> CsvWriter(IFileManager::Get().CreateFileWriter(*CsvPath));
+    if (!CsvWriter)
+    {
+        Result.Message = TEXT("Could not open CSV for writing: ") + CsvPath;
+        return Result;
+    }
+    bool bCsvWriteFailed = false;
+    auto FlushCsv = [&]()
+    {
+        if (CsvText.IsEmpty() || bCsvWriteFailed) return;
+        FTCHARToUTF8 Encoded(*CsvText);
+        CsvWriter->Serialize(const_cast<ANSICHAR*>(Encoded.Get()), Encoded.Length());
+        bCsvWriteFailed = CsvWriter->IsError();
+        CsvText.Reset();
+    };
+    FlushCsv();
     int64 Rows = 0;
     int64 PeakActive = 0;
     double MaximumSpeed = 0.0;
@@ -209,6 +260,7 @@ FBarragePreviewReportResult FBarragePreviewReport::Write(const UBarragePattern* 
             + Number(P.Lifetime) + TEXT(",") + Number(Model.GetImpactTime(Index)) + TEXT(",")
             + ExitPolicy + TEXT(",") + Number(BeforeSpeed) + TEXT(",") + Number(AfterSpeed) + TEXT("\n");
         ++Rows;
+        if (CsvText.Len() >= 65536) FlushCsv();
     };
     // Merge exact authored events with the fixed sampling grid in chronological order.
     // These event rows never mutate the sampled-distance accumulator.
@@ -230,7 +282,7 @@ FBarragePreviewReportResult FBarragePreviewReport::Write(const UBarragePattern* 
         return A.bSpawn && !B.bSpawn;
     });
     int32 EventCursor=0;
-    for (int64 Step=0; Step<=TimeSteps; Step+=Stride)
+    for (int64 Step=0; !Settings->bEventRowsOnly && Step<=TimeSteps; Step+=Stride)
     {
         const double Time = FMath::Min(DurationSeconds, double(Step)/Rate);
         while (EventCursor<Events.Num() && Events[EventCursor].Time<=Time+1.e-9)
@@ -257,15 +309,22 @@ FBarragePreviewReportResult FBarragePreviewReport::Write(const UBarragePattern* 
                 Event.Condition == EBarrageMotionTransitionCondition::NextEmission ? TEXT("next_emission_transition") :
                 TEXT("age_transition"), Event.FromPhase);
     }
+    FlushCsv();
+    CsvWriter->Close();
+    bCsvWriteFailed = bCsvWriteFailed || CsvWriter->IsError();
+    CsvWriter.Reset();
     Spawned=Points.Num();
     FString Configuration = TEXT("BARRAGE PREVIEW CONFIGURATION\n");
     Configuration += TEXT("ReportId = ") + Id + TEXT("\nPattern = ") + Pattern->GetPathName() + TEXT("\n");
-    Configuration += FString::Printf(TEXT("PreviewMode = %s\nRequestedDurationSeconds = %.6f\nConfiguredSampleRateHz = %d\nEffectiveSampleStride = %lld\nRowLimit = %lld\n"),
-        bFlightView ? TEXT("Travel") : TEXT("Activation"),DurationSeconds,Rate,Stride,Limit);
+    Configuration += FString::Printf(TEXT("PreviewMode = %s\nRequestedDurationSeconds = %.6f\nConfiguredSampleRateHz = %d\nEffectiveSampleStride = %lld\nRowLimit = %lld\nReportEventsOnly = %s\n"),
+        bFlightView ? TEXT("Travel") : TEXT("Activation"),DurationSeconds,Rate,Stride,Limit,
+        Settings->bEventRowsOnly ? TEXT("true") : TEXT("false"));
     Configuration += TEXT("EngineVersion = ") + FEngineVersion::Current().ToString() + TEXT("\n");
     if (const TSharedPtr<IPlugin> Plugin=IPluginManager::Get().FindPlugin(TEXT("Barrage")))
         Configuration += TEXT("BarragePluginVersion = ") + Plugin->GetDescriptor().VersionName + TEXT("\n");
     Configuration += TEXT("WorldInteractions = not simulated (collision, arbitrary external gravity and gameplay events)\n");
+    Configuration += TEXT("TargetProxyCollision = approximate; Destroy-on-Hit proxy may estimate death, never a verified World event\n");
+    Configuration += TEXT("RuntimeAllPreview = correlated by source projectile + invocation; World events remain proxy estimates\n");
     Configuration += TEXT("TargetPreview = editor-only; never serialized into Pattern\n");
     const FBarragePreviewTarget& Target=Model.GetTarget();
     Configuration += FString::Printf(TEXT("Target.Enabled = %s\nTarget.PingPong = %s\nTarget.Center = %s\nTarget.HalfRangeCm = %.6f\nTarget.ArcHeightCm = %.6f\nTarget.SpeedCmPerSecond = %.6f\nTarget.CapsuleRadiusCm = %.6f\nTarget.CapsuleHalfHeightCm = %.6f\n"),
@@ -292,10 +351,28 @@ FBarragePreviewReportResult FBarragePreviewReport::Write(const UBarragePattern* 
             Configuration += FString::Printf(TEXT("Layer %d effective profile: inherited default profile above\n"),I);
         }
     }
+    const auto ConfigurationFindings = BarrageAuthoringAudit::Inspect(Pattern);
+    Configuration += FString::Printf(TEXT("\n--- Authoring Prerequisite Audit ---\nWarnings = %d\n"), ConfigurationFindings.Num());
+    for (const auto& Finding : ConfigurationFindings)
+        Configuration += BarrageAuthoringAudit::Format(Finding) + TEXT("\n");
+    Configuration += TEXT("\n--- Correlation Timing Estimates (straight Profile; not World proof) ---\n");
+    for (const FString& Evidence : BarrageAuthoringAudit::TimingEvidence(Pattern))
+        Configuration += Evidence + TEXT("\n");
     FString Summary = TEXT("BARRAGE PREVIEW REPORT\nReportId = ") + Id + TEXT("\nPattern = ") + Pattern->GetPathName() + TEXT("\n");
-    Summary += FString::Printf(TEXT("DurationSeconds = %.3f\nProjectilesScheduled = %lld\nPeakActiveAtSampleTimes = %lld\nCSVRows = %lld\nSamples = %d\nMaxEstimatedSpeedCmPerSecond = %.3f\n"),
-        DurationSeconds,Spawned,PeakActive,Rows,Result.Samples,MaximumSpeed);
-    Summary += FString::Printf(TEXT("ConfiguredSampleRateHz = %d\nEffectiveSampleStride = %lld\n"),Rate,Stride);
+    Summary += FString::Printf(TEXT("DurationSeconds = %.3f\nProjectilesScheduled = %lld\nPeakActiveAtSampleTimes = %s\nCSVRows = %lld\nSamples = %d\nMaxEstimatedSpeedCmPerSecond = %.3f\n"),
+        DurationSeconds,Spawned,
+        * (Settings->bEventRowsOnly ? FString(TEXT("N/A")) : FString::Printf(TEXT("%lld"), PeakActive)),
+        Rows,Result.Samples,MaximumSpeed);
+    Summary += FString::Printf(TEXT("ConfiguredSampleRateHz = %d\nEffectiveSampleStride = %lld\nReportEventsOnly = %s\n"),Rate,Stride,
+        Settings->bEventRowsOnly ? TEXT("true") : TEXT("false"));
+    const auto AuditFindings = BarrageAuthoringAudit::Inspect(Pattern);
+    Summary += FString::Printf(TEXT("AuthoringAuditWarnings = %d\n"), AuditFindings.Num());
+    Summary += TEXT("--- Authoring Prerequisite Audit (advisory, not World proof) ---\n");
+    for (const auto& Finding : AuditFindings)
+        Summary += BarrageAuthoringAudit::Format(Finding) + TEXT("\n");
+    Summary += TEXT("--- Correlation Timing Estimates (straight Profile; not World proof) ---\n");
+    for (const FString& Evidence : BarrageAuthoringAudit::TimingEvidence(Pattern))
+        Summary += Evidence + TEXT("\n");
     Summary += TEXT("--- Layers ---\n");
     for (int32 L=0; L<Pattern->Layers.Num(); ++L)
     {
@@ -327,21 +404,23 @@ FBarragePreviewReportResult FBarragePreviewReport::Write(const UBarragePattern* 
                  Block.Trigger==EBarrageLayerActivation::OnProjectileDeath)) bWorldOnly=true;
         // A Preview Report is not authoritative for World-only events. Explicitly
         // report the verification state rather than interpreting zero as a pass.
-        const TCHAR* Verification = bWorldOnly ? TEXT("WORLD_REQUIRED") : TEXT("PREVIEW_OBSERVED");
+        const TCHAR* Verification = bWorldOnly
+            ? (Count > 0 ? TEXT("PROXY_ESTIMATE_WORLD_REQUIRED") : TEXT("WORLD_REQUIRED"))
+            : TEXT("PREVIEW_OBSERVED");
         Summary += FString::Printf(TEXT("LayerEvidence[%d] count=%d first_emission=%.6f last_emission=%.6f transitions=%d world_event_dependent=%s verification=%s\n"),
             L,Count,Count?First:-1.0,Last,Transitions,bWorldOnly?TEXT("true"):TEXT("false"),Verification);
     }
-    Summary += TEXT("VerificationPolicy = PREVIEW_ONLY; WORLD_REQUIRED is not a pass or failure and requires an actual World collision/event test.\n");
+    Summary += TEXT("VerificationPolicy = PREVIEW_ONLY; PROXY_ESTIMATE_WORLD_REQUIRED is speculative target-proxy output, not a World pass; WORLD_REQUIRED means the event could not be established in preview.\n");
     Summary += FString::Printf(TEXT("ExactPreviewMotionTransitions = %lld\n"),KnownTransitions);
     Summary += TEXT("Note: velocity is derived from preview position deltas; path distance is sampled chord-length approximation.\n");
     Summary += TEXT("Note: all motion transition rows include 1ms one-sided speed estimates before/after the boundary and the authored Exit Speed Policy. Values of -1 mean unavailable. These are NOT authoritative runtime velocity snapshots.\n");
     Summary += TEXT("Note: orbital speed can exceed profile speed during orbit; Exit Speed only controls the handoff into the next Movement Phase, not motion within the orbit.\n");
-    if (Stride>1) Summary += TEXT("Warning: output time samples were downsampled to respect the maximum-row budget.\n");
+    if (Settings->bEventRowsOnly) Summary += TEXT("Note: Event-only report intentionally contains no periodic position samples. PeakActiveAtSampleTimes is not measured.\n");
+    else if (Stride>1) Summary += TEXT("Warning: output time samples were downsampled to respect the maximum-row budget.\n");
     Summary += TEXT("Note: spawn and preview-observed Age/Distance/NextEmission transition events have exact deterministic preview timestamps. Ordinary sample rows can still show unknown phase for event-driven transitions.\n");
     Summary += TEXT("Note: the report uses deterministic editor-preview assumptions and is not a PIE/world capture.\n");
     Summary += TEXT("PreviewMessage = ") + Model.GetMessage() + TEXT("\n");
     Summary += FString::Printf(TEXT("PreviewTruncated = %s\nUnsupportedGravity = %s\n"),Model.IsTruncated()?TEXT("true"):TEXT("false"),Model.HasUnsupportedGravity()?TEXT("true"):TEXT("false"));
-    const FString CsvPath=FPaths::Combine(Folder,TEXT("ProjectileTimeline.csv"));
     const FString ConfigPath=FPaths::Combine(Folder,TEXT("Configuration.txt"));
     const FString SummaryPath=FPaths::Combine(Folder,TEXT("Summary.txt"));
     int32 ProxyHits=0;
@@ -376,7 +455,7 @@ FBarragePreviewReportResult FBarragePreviewReport::Write(const UBarragePattern* 
             ++Displayed;
         }
     }
-    const bool bOk=Save(CsvPath,CsvText) && Save(ConfigPath,Configuration) &&
+    const bool bOk=!bCsvWriteFailed && Save(ConfigPath,Configuration) &&
         (!Settings->bGenerateSummary || Save(SummaryPath,Summary));
     if (!bOk)
     {

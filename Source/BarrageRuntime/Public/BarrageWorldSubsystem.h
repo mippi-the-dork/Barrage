@@ -124,7 +124,7 @@ private:
     void ObserveSpawn(FBarrageActivePlayback& Playback, const FBarrageScheduledShot& Shot,
         const FBarrageProjectileHandle& Handle, const FVector& Position);
     void EnqueueEventShots(FBarrageActivePlayback& Playback, int32 RuleIndex, uint64& FiredRules,
-        const FVector& Origin);
+        TMap<int32, double>& FirstCorrelatedEventTimes, const FVector& Origin);
     FBarrageProjectileHandle SpawnPlaybackShot(FBarrageActivePlayback& Playback,
         const FBarrageScheduledShot& Shot, const FVector& Position, const FVector& AnchorOffset);
     TArray<FBarrageRemovalRecord> PendingExplicitRemovals;

@@ -168,7 +168,7 @@ bool FBarrage70PresetIdentity::RunTest(const FString&)
     for(int32 Copy=0;Copy<3;++Copy)
     {
         const auto Layers=BarrageIntegrationQA::Create(Index);
-        TestEqual(TEXT("Expected layer count"),Layers.Num(),Index==6?2:3);
+        TestEqual(TEXT("Expected layer count"),Layers.Num(),(Index==6 || Index>=10)?2:3);
         for(const auto& Layer:Layers)
         {
             TestTrue(TEXT("Unique layer id on each insertion"),Layer.LayerId.IsValid()&&!Seen.Contains(Layer.LayerId));

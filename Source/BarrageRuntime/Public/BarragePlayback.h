@@ -57,6 +57,12 @@ struct BARRAGERUNTIME_API FBarrageEventLayer
     float DistanceCm = 0.0f;
     float StartDelaySeconds = 0.0f;
     int32 EveryNth = 1; // per event rule, in event arrival order
+    // ALL rule mask always belongs to one compiled source Layer and invocation.
+    // The scope selects stable-handle ownership or one invocation-wide aggregate.
+    uint64 CorrelatedAllMask = 0; // zero means independent ANY event
+    EBarrageCorrelationScope CorrelationScope = EBarrageCorrelationScope::SameProjectile;
+    float MaxCorrelationWindowSeconds = 0.0f; // zero preserves unlimited correlation
+    int32 CorrelatedAllOrdinalRule = INDEX_NONE; // shared EveryNth counter for completed ALL sets
     UPROPERTY() TArray<FBarrageScheduledShot> TemplateShots;
 };
 
@@ -78,6 +84,19 @@ struct BARRAGERUNTIME_API FBarrageObservedProjectile
     FVector LastPosition = FVector::ZeroVector;
     double DistanceTraveledCm = 0.0;
     uint64 FiredRules = 0;
+    // Indexed by correlated gate's first rule. Only allocated for a projectile
+    // that actually receives a runtime ALL event. One timestamp per gate.
+    TMap<int32, double> FirstCorrelatedEventTimes;
+};
+
+// Transient once-per-invocation runtime correlation, keyed by the first rule
+// index (which is unique across invocation compilation, including repeats).
+struct BARRAGERUNTIME_API FBarrageInvocationGateState
+{
+    uint64 FiredMask = 0;
+    double FirstEventTime = 0.0;
+    bool bHasFirstEvent = false;
+    bool bCompleted = false;
 };
 
 USTRUCT()
@@ -89,6 +108,7 @@ struct BARRAGERUNTIME_API FBarrageActivePlayback
     UPROPERTY() TArray<FBarrageEventLayer> EventLayers;
     UPROPERTY() TArray<FBarragePendingEventShot> PendingEventShots;
     TArray<FBarrageObservedProjectile> ObservedProjectiles;
+    TMap<int32, FBarrageInvocationGateState> InvocationGates;
     TArray<int32> EventRuleOrdinals; // sparse runtime counters; no projectile-local overhead
     int32 NextInvocationId = 0;
     int32 EventShotsEmitted = 0;

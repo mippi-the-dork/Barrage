@@ -122,7 +122,8 @@ struct BARRAGERUNTIME_API FBarrageEmissionBlock
 };
 
 // Activation stack: triggers are independent event sources for ANY, and prerequisites
-// for ALL. ALL is supported for deterministic scheduled triggers only in this pass.
+// ALL can combine scheduled triggers or runtime events from the SAME projectile.
+// Runtime ALL never combines events from unrelated projectiles or invocations.
 UENUM(BlueprintType)
 enum class EBarrageActivationBlockKind : uint8
 {
@@ -134,8 +135,18 @@ UENUM(BlueprintType)
 enum class EBarrageActivationCombination : uint8
 {
     Any UMETA(DisplayName="Any Trigger", ToolTip="Each qualifying Trigger independently activates this Layer."),
-    All UMETA(DisplayName="All Scheduled Triggers", ToolTip="Activate once after every supported scheduled prerequisite is satisfied.")
+    All UMETA(DisplayName="All Triggers", ToolTip="Scheduled prerequisites combine at the latest time. Runtime prerequisites correlate per source projectile, never between unrelated projectiles. Do not mix scheduled and runtime prerequisites.")
 };
+// Runtime ALL gate ownership. Default is the original same-projectile rule.
+// Invocation aggregates the first matching event of each type from ANY member
+// of one source Layer in the same compiled Pattern invocation, once only.
+UENUM(BlueprintType)
+enum class EBarrageCorrelationScope : uint8
+{
+    SameProjectile UMETA(DisplayName="Same Projectile", ToolTip="All runtime prerequisites must occur on one stable projectile."),
+    SourceInvocation UMETA(DisplayName="Source Layer Invocation", ToolTip="Each prerequisite may come from a different projectile in the same source Layer and Pattern invocation. Emits once per invocation.")
+};
+
 USTRUCT(BlueprintType)
 struct BARRAGERUNTIME_API FBarrageActivationBlock
 {
@@ -190,6 +201,10 @@ struct BARRAGERUNTIME_API FBarragePatternLayer
     GENERATED_BODY()
     UPROPERTY() FGuid LayerId;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Activation Stack") EBarrageActivationCombination ActivationCombination = EBarrageActivationCombination::Any;
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Activation Stack", meta=(ToolTip="Runtime ALL ownership. Same Projectile is backward-compatible. Source Layer Invocation combines events across projectiles from the same Layer in one Pattern invocation and activates only once.")) EBarrageCorrelationScope CorrelationScope = EBarrageCorrelationScope::SameProjectile;
+    // Zero preserves the existing unbounded per-projectile ALL gate. Positive
+    // values require all prerequisites within this many seconds of the first.
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Activation Stack", meta=(ClampMin="0", ClampMax="86400", Units="s", ToolTip="Maximum seconds between first and last runtime ALL prerequisites in the selected correlation scope. 0 disables the time limit. Not used for scheduled/ANY activations.")) float MaxCorrelationWindowSeconds = 0.0f;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Activation Stack") TArray<FBarrageActivationBlock> ActivationBlocks;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Motion Stack") TArray<FBarrageMotionBlock> MotionBlocks;
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Formation Stack") TArray<FBarrageFormationBlock> FormationBlocks;

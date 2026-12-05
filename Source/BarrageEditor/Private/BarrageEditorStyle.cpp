@@ -19,6 +19,8 @@ void FBarrageEditorStyle::Register()
     {
         Set.Set(FName(Name), new FSlateImageBrush(Set.RootToContentDir(FString(File), TEXT(".png")), FVector2D(18, 18)));
     };
+    Style->Set(FName(TEXT("Barrage.PluginMark")),
+        new FSlateVectorImageBrush(Style->RootToContentDir(TEXT("Barrage-Icon"), TEXT(".svg")), FVector2D(24.0f,24.0f)));
     AddIcon(*Style, TEXT("Barrage.ShotPrevious"), TEXT("shot-prev"));
     AddIcon(*Style, TEXT("Barrage.ShotNext"), TEXT("shot-next"));
     AddIcon(*Style, TEXT("Barrage.IconPlay"), TEXT("icon-play"));

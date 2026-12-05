@@ -515,6 +515,15 @@ void FBarragePatternDetailsCustomization::CustomizeDetails(IDetailLayoutBuilder&
         const TSharedRef<SVerticalBox> Items=SNew(SVerticalBox);
         FCardFields Combination;
         Combination.Add(Layer->GetChildHandle(TEXT("ActivationCombination")),LOCTEXT("CombinationMode","Mode"),Utilities,true);
+        // A finite window is meaningful only for same-projectile runtime ALL.
+        // The compiler remains the authority for rejecting scheduled/ANY misuse.
+        if (Current.ActivationCombination == EBarrageActivationCombination::All)
+        {
+            Combination.Add(Layer->GetChildHandle(TEXT("CorrelationScope")),
+                LOCTEXT("ActivationCorrelationScope", "Scope"), Utilities, false);
+            Combination.Add(Layer->GetChildHandle(TEXT("MaxCorrelationWindowSeconds")),
+                LOCTEXT("ActivationWindow", "Window (0 = unlimited)"), Utilities, false);
+        }
         AddCard(Items,MakeCard(Prefix+TEXT("Activation.Combination"),LOCTEXT("CombinationTitle","Combination"),ECardGuard::Fixed,Combination));
         const TSharedPtr<IPropertyHandle> Parent=Layer->GetChildHandle(TEXT("ActivationBlocks"));
         const TSharedPtr<IPropertyHandleArray> Array=Parent.IsValid()?Parent->AsArray():nullptr;
